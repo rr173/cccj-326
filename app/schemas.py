@@ -1,0 +1,253 @@
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------- configuration
+class AlertConfigIn(BaseModel):
+    """一条告警的配置：责任团队 + 影响区域。"""
+    team_id: str = Field(min_length=1)
+    team_name: Optional[str] = None
+    area_id: str = Field(min_length=1)
+    area_name: Optional[str] = None
+
+
+class AlertConfigOut(BaseModel):
+    product_id: str
+    alert_id: str
+    team_id: str
+    team_name: Optional[str]
+    area_id: str
+    area_name: Optional[str]
+    updated_at: str
+
+
+class AlertConfigState(BaseModel):
+    product_id: str
+    alert_id: str
+    team_id: str
+    team_name: Optional[str]
+    area_id: str
+    area_name: Optional[str]
+    updated_at: str
+    seq: Optional[int] = None
+    signal_state: Optional[Literal["on", "off"]] = "off"
+    signal_updated_at: Optional[str] = None
+
+
+# -------------------------------------------------------------------- signals
+class SignalIn(BaseModel):
+    """监控器上报：seq 在该信号的监听器内单调递增，只前进不后退。"""
+    seq: int = Field(ge=0)
+    state: Literal["on", "off"]
+
+
+class SignalOut(BaseModel):
+    product_id: str
+    alert_id: str
+    seq: int
+    state: Literal["on", "off"]
+    applied: bool
+    accepted: bool
+    note: str
+    current_seq: int
+    current_state: Literal["on", "off"]
+    incident_id: Optional[int] = None
+    incident_status: Optional[Literal["open", "ended"]] = None
+
+
+# -------------------------------------------------------------- area / claims
+class ClaimIn(BaseModel):
+    team_id: str = Field(min_length=1)
+    operator: Optional[str] = None
+
+
+class ClaimOut(BaseModel):
+    claim_id: int
+    area_id: str
+    round_no: int
+    team_id: str
+    operator: Optional[str]
+    claimed_at: str
+    takeover: bool
+    previous_accepter: Optional[str]
+
+
+class FindingIn(BaseModel):
+    text: str = Field(min_length=1)
+    team_id: Optional[str] = None
+    operator: Optional[str] = None
+
+
+class FindingOut(BaseModel):
+    finding_id: int
+    area_id: str
+    round_no: int
+    claim_id: Optional[int]
+    team_id: str
+    operator: Optional[str]
+    text: str
+    created_at: str
+
+
+class ClaimRecord(BaseModel):
+    claim_id: int
+    round_no: int
+    team_id: str
+    operator: Optional[str]
+    status: Literal["active", "revoked", "confirmed"]
+    claimed_at: str
+    ended_at: Optional[str]
+    revoked_reason: Optional[str]
+    previous_team: Optional[str]
+
+
+class ConfirmIn(BaseModel):
+    team_id: str = Field(min_length=1)
+    operator: Optional[str] = None
+    # 结案回执 / 轮次用来防止旧回执关闭新一轮。两者可选；
+    # 一旦提供就必须与当前待确认轮次一致。
+    receipt: Optional[str] = None
+    round_no: Optional[int] = Field(default=None, ge=1)
+
+
+# --------------------------------------------------------------------- views
+DutyStatus = Literal[
+    "unclaimed",
+    "claimed",
+    "takeover_required",
+    "awaiting_confirmation",
+    "confirmed",
+    "auto_ended",
+]
+RoundStatus = Literal["active", "awaiting_confirmation", "confirmed", "auto_ended"]
+
+
+class AreaView(BaseModel):
+    product_id: str
+    incident_id: int
+    area_id: str
+    area_name: Optional[str]
+    round_id: int
+    round_no: int
+    round_created_at: str
+    status: RoundStatus
+    duty_status: DutyStatus
+    has_active_coverage: bool
+    alert_ids: list[str]
+    active_alert_ids: list[str]
+    eligible_teams: list[str]
+    claimant: Optional[str]
+    claim_id: Optional[int]
+    claim_status: Optional[str]
+    last_accepter: Optional[str]
+    last_accepter_claim_id: Optional[int]
+    previous_accepter: Optional[str]
+    handover_required: bool
+    claimable: bool
+    awaiting_confirmation: bool
+    recovered_awaiting_confirmation: bool
+    receipt: Optional[str]
+    claim_count: int
+    findings_count: int
+    confirmed_at: Optional[str] = None
+    auto_ended_at: Optional[str] = None
+
+
+class RoundView(BaseModel):
+    round_id: int
+    incident_id: int
+    area_id: str
+    area_name: Optional[str]
+    round_no: int
+    status: RoundStatus
+    duty_status: DutyStatus
+    receipt: Optional[str]
+    last_accepter: Optional[str]
+    claim_count: int
+    findings_count: int
+    created_at: str
+    updated_at: str
+    confirmed_at: Optional[str]
+    auto_ended_at: Optional[str]
+    is_current: bool
+
+
+class AreaDetail(AreaView):
+    history: list[RoundView]
+    findings: list[FindingOut]
+    claims: list[ClaimRecord]
+
+
+class IncidentView(BaseModel):
+    product_id: str
+    status: Literal["none", "open", "ended"]
+    incident_id: Optional[int]
+    opened_at: Optional[str]
+    ended_at: Optional[str]
+    ended: bool
+    active_signal_count: int
+    all_signals_off: bool
+    areas: list[AreaView]
+    queue: list[AreaView]
+    pending_confirmation: list[AreaView]
+    auto_ended_areas: list[str]
+    confirmed_areas: list[str]
+    incident_count: int
+
+
+class QueueView(BaseModel):
+    product_id: str
+    incident_id: Optional[int]
+    incident_status: Literal["none", "open", "ended"]
+    ended: bool
+    queue: list[AreaView]
+    pending_confirmation: list[AreaView]
+    handover_required: list[AreaView]
+
+
+class TeamsView(BaseModel):
+    product_id: str
+    incident_id: Optional[int]
+    incident_status: Literal["none", "open", "ended"]
+    teams_by_area: dict[str, list[str]]
+    claimable_by_area: dict[str, list[str]]
+    claimed_by_area: dict[str, str]
+    queue_by_team: dict[str, list[str]]
+    all_claimable_teams: list[str]
+
+
+class ConfirmOut(BaseModel):
+    product_id: str
+    area: AreaView
+    receipt: str
+    incident_status: Literal["open", "ended"]
+    incident_ended: bool
+
+
+class EventView(BaseModel):
+    event_id: int
+    product_id: str
+    incident_id: Optional[int]
+    area_id: Optional[str]
+    round_id: Optional[int]
+    kind: str
+    team_id: Optional[str]
+    detail: Optional[str]
+    created_at: str
+
+
+class CheckView(BaseModel):
+    product_id: str
+    version: str
+    incident_status: Literal["none", "open", "ended"]
+    problems: list[str]
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorBody
