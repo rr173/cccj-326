@@ -391,3 +391,56 @@ class CutoverEventView(BaseModel):
 
 class TicketDetail(TicketView):
     events: list[CutoverEventView]
+
+
+# -------------------------------------------------------------- 服务依赖与故障影响
+class DependencyEdgeIn(BaseModel):
+    """一条依赖边：dependent 依赖 dependency（dependency 故障可能影响 dependent）。"""
+    dependent: str = Field(min_length=1)
+    dependency: str = Field(min_length=1)
+
+
+class DependencyBatchIn(BaseModel):
+    """整批依赖变更：全部生效或全部不生效；同一批内先删后加。"""
+    add: list[DependencyEdgeIn] = []
+    remove: list[DependencyEdgeIn] = []
+
+
+class DependencyEdgeView(BaseModel):
+    dependent: str
+    dependency: str
+    created_at: str
+
+
+class DependencyListOut(BaseModel):
+    edges: list[DependencyEdgeView]
+    products: list[str]
+
+
+class DependencyBatchOut(BaseModel):
+    applied: bool
+    added: list[DependencyEdgeIn]
+    removed: list[DependencyEdgeIn]
+    impacts_started: int
+    impacts_ended: int
+    edges: list[DependencyEdgeView]
+
+
+class ImpactPeriodView(BaseModel):
+    """影响时段 [started_at, ended_at)；ended_at 为空表示仍在影响中。"""
+    impact_id: int
+    product_id: str
+    root_product_id: str
+    incident_id: int
+    started_at: str
+    ended_at: Optional[str]
+    active: bool
+    start_reason: Literal["incident_opened", "topology_changed"]
+    end_reason: Optional[Literal["incident_ended", "topology_changed"]]
+
+
+class ProductImpactsOut(BaseModel):
+    product_id: str
+    impacts: list[ImpactPeriodView]
+    active_impacts: Optional[list[ImpactPeriodView]] = None
+    affected_products: Optional[list[str]] = None

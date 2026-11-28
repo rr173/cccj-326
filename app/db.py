@@ -179,6 +179,47 @@ CREATE UNIQUE INDEX IF NOT EXISTS cutover_area_one_occupied
     ON cutover_ticket_area(product_id, area_id) WHERE occupied = 1;
 CREATE INDEX IF NOT EXISTS cutover_area_ticket
     ON cutover_ticket_area(ticket_id, area_id);
+
+-- ---------------------------------------------------------------------------
+-- 服务依赖与故障影响。
+-- ---------------------------------------------------------------------------
+
+-- 边 (dependent_product, dependency_product) 表示 “dependent 依赖 dependency”：
+-- dependency 的活动故障可能沿依赖关系（含传递）影响 dependent。
+-- 拓扑只允许有向无环：任何会形成循环的批量变更整体拒绝。
+CREATE TABLE IF NOT EXISTS dependency_edge (
+    dependent_product  TEXT NOT NULL,
+    dependency_product TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (dependent_product, dependency_product)
+);
+
+-- 影响时段：某产品被某根故障（root_product_id 的 incident_id）影响的
+-- [started_at, ended_at) 区间；ended_at 为 NULL 表示仍在影响中。
+-- 同一产品可同时被多个故障影响（每根故障一行）；已结束的时段保留，
+-- 后续拓扑变化只关闭当前开放的时段或开启新时段，绝不改写历史行。
+CREATE TABLE IF NOT EXISTS impact_period (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id TEXT NOT NULL,
+    root_product_id TEXT NOT NULL,
+    incident_id INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    start_reason TEXT NOT NULL
+        CHECK (start_reason IN ('incident_opened', 'topology_changed')),
+    end_reason TEXT
+        CHECK (end_reason IN ('incident_ended', 'topology_changed')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- 同一 (受影响产品, 根故障产品, 根故障) 同一时刻最多一个开放时段；数据库兜底。
+CREATE UNIQUE INDEX IF NOT EXISTS impact_period_one_open
+    ON impact_period(product_id, root_product_id, incident_id)
+    WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS impact_period_product
+    ON impact_period(product_id, id);
+CREATE INDEX IF NOT EXISTS impact_period_root
+    ON impact_period(root_product_id, incident_id);
 """
 
 

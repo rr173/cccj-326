@@ -30,6 +30,8 @@ python3 main.py                       # 或 uvicorn app.main:app --reload
 | 冗余组 group | 一组互为备用的区域 + 至少保留的可用区域数；同一区域可属于多组。 |
 | 割接单 ticket | 产品内唯一单号，需要同时停用的区域与 UTC 左闭右开窗口。 |
 | 实际占用 occupancy | 开工后逐区占用；只有现场显式归还才释放。 |
+| 依赖边 dependency | 跨产品的有向边“A 依赖 B”：B 的活动故障可能沿依赖（含传递）影响 A。 |
+| 影响时段 impact | 某产品被某根故障影响的 `[started_at, ended_at)` 区间，标明根故障 `product_id` 与故障 ID。 |
 
 ### 状态机（每个区域轮次）
 
@@ -108,6 +110,39 @@ ISO-8601（无时区按 UTC 处理）。
 7. **并发**：预约、规则变更、开工、归还与告警写入都在同库 `BEGIN IMMEDIATE`
    下串行提交，按提交顺序得到一致结果；可据 `event` 流水核对先后。
 
+### 服务依赖与故障影响
+
+值班台可以为产品间登记依赖，并据此说明活动故障正沿依赖关系影响哪些其他
+产品、影响何时开始与结束。依赖与影响都只是本地记录，**不探测外部服务、
+不发送通知**。
+
+1. **依赖边**：`{"dependent": "A", "dependency": "B"}` 表示“A 依赖 B”，
+   即 B 的活动故障可能影响 A；沿依赖链传递（A 依赖 B、B 依赖 C 时，C 的
+   故障影响 B 与 A）。依赖只能连接**已存在的产品**（有任一告警配置或故障
+   记录），否则返回 `404 unknown_product`。
+2. **整批原子变更**：`POST /api/v1/dependencies` 一次提交若干 `add` /
+   `remove`，校验（产品存在、无环）全部通过才落库，**要么全部生效、要么
+   全部不生效**。结果边集合 =（当前边 − remove）∪ add，同一批内先删后加；
+   重复添加、删除不存在的边是幂等空操作。任何会使拓扑成环（含自环）的
+   批次整体拒绝，返回 `409 dependency_cycle` 并在 `detail.cycle` 给出构成
+   环的产品序列。
+3. **影响时段**：根产品故障一开立，当前拓扑下每个（传递）依赖它的产品
+   立即记一条影响时段（`start_reason=incident_opened`）；依赖变更立即重新
+   评估**所有**活动故障的直接及传递影响——路径消失的时段关闭、路径出现的
+   时段开启（`topology_changed`）；根故障结束时，以它为根的全部开放时段
+   关闭（`end_reason=incident_ended`）。
+4. **多故障并存**：同一产品可同时受多个故障影响，每根故障一条时段，互不
+   清除——结束其中一个故障或移除其中一条依赖，只关闭对应的时段；只要还
+   有另一条路径通向仍活动的根故障，影响就继续。
+5. **历史保留**：已结束的时段是历史事实，后续拓扑变化与故障变化都不会
+   改写或删除它们；同一对产品再次受影响时开启新时段（新 `impact_id`），
+   与历史时段并存。重估只关闭/开启时段，发生在触发它的同一事务内。
+6. **一致先后**：依赖变更与影响重估和信号、领用、结案、割接共用同库
+   `BEGIN IMMEDIATE` 写锁，按提交顺序取得一致先后；`dependency_updated`、
+   `impact_started`、`impact_ended` 都写入相关产品的 `event` 流水。
+   `GET /check` 会顺带核对影响时段不变量（开放时段的根故障仍在进行、
+   依赖路径仍存在、开放故障的依赖者都有开放时段）。
+
 ## API 摘要
 
 所有路径前缀 `/api/v1/products/{product_id}`。
@@ -139,6 +174,18 @@ ISO-8601（无时区按 UTC 处理）。
 | POST | `/cutovers/{ticket_no}/cancel` | 撤销 `{reason?}`（仅未开工） |
 | POST | `/cutovers/{ticket_no}/start` | 开工 `{version, operator?, areas?}`，返回 `credential` |
 | POST | `/cutovers/{ticket_no}/areas/{area_id}/return` | 归还 `{credential, operator?}` |
+| GET | `/impacts?status=` | 本产品作为受影响方的影响时段（根故障产品 + 故障 ID） |
+| GET | `/impacts/caused?status=` | 本产品故障沿依赖影响了哪些其他产品 |
+
+跨产品接口（前缀 `/api/v1`，不带 `product_id`）：
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/dependencies?product_id=` | 依赖边列表（可按相关产品过滤） |
+| POST | `/dependencies` | 整批应用 `{add: [...], remove: [...]}`；拒绝成环，全部生效或全部不生效 |
+| GET | `/impacts?status=&product_id=&root_product_id=&incident_id=` | 全局影响时段查询 |
+
+`status` 过滤取值：`active`（仍在影响中）、`ended`（已结束）、`all`（默认，全部）。
 
 错误体统一为 `{"error": {"code": "...", "message": "...", "detail": {...}?}}`。
 `detail` 仅在需要区分冲突区域/不达标冗余组等结构化冲突时出现。
@@ -166,6 +213,13 @@ ISO-8601（无时区按 UTC 处理）。
 | `ticket_not_started` | 409 | 未开工单没有可归还区域 |
 | `group_change_breaks_availability` | 409 | 冗余组变更破坏已接受预约或当前实际占用 |
 | `group_change_breaks_actual_occupancy` | 409 | 变更试图移除尚未归还的区域 |
+
+依赖与影响常见错误码：
+
+| 错误码 | 状态 | 含义 |
+| --- | --- | --- |
+| `unknown_product` | 404 | 新增依赖边引用了不存在的产品（无告警配置也无故障记录），`detail.unknown_products` 列出 |
+| `dependency_cycle` | 409 | 批量变更会使依赖拓扑成环（含自环），整批拒绝，`detail.cycle` 给出环路径 |
 
 ## 典型流程
 
@@ -230,19 +284,52 @@ curl -s $B/cutovers/status; curl -s $B/cutovers/CT-2026-001
 curl -s "$B/cutovers/calendar?start=$S&end=$E"
 ```
 
+### 依赖与影响查询流程
+
+```bash
+V=http://127.0.0.1:8000/api/v1
+# 0. 依赖只能连接已存在的产品（先各自配置过告警）
+curl -s -X PUT $V/products/web/alerts/http-5xx -H 'content-type: application/json' \
+  -d '{"team_id":"sre","area_id":"ingress"}'
+curl -s -X PUT $V/products/db/alerts/db-pool -H 'content-type: application/json' \
+  -d '{"team_id":"dba","area_id":"payments"}'
+
+# 1. 整批维护依赖：web 依赖 db（全部生效或全部不生效；成环整批拒绝）
+curl -s -X POST $V/dependencies -H 'content-type: application/json' \
+  -d '{"add":[{"dependent":"web","dependency":"db"}],"remove":[]}'
+
+# 2. db 出现活动故障 -> web 立即出现影响时段
+curl -s -X POST $V/products/db/alerts/db-pool/signals \
+  -H 'content-type: application/json' -d '{"seq":1,"state":"on"}'
+
+# 3. 查询：web 正被哪些故障影响；db 的故障正影响哪些产品
+curl -s "$V/products/web/impacts?status=active"
+curl -s "$V/products/db/impacts/caused?status=active"
+curl -s "$V/impacts?status=active"            # 全局视图
+
+# 4. 故障结束或依赖移除 -> 时段关闭并保留（status=all 可查历史）
+curl -s -X POST $V/products/db/alerts/db-pool/signals \
+  -H 'content-type: application/json' -d '{"seq":2,"state":"off"}'
+curl -s "$V/products/web/impacts?status=all"
+```
+
 ## 实现结构
 
 ```
 app/db.py        SQLite 连接与 schema；写事务 BEGIN IMMEDIATE
 app/service.py   Coordinator（故障状态机）+ CutoverCoordinator（割接协调）
+                 + DependencyCoordinator（依赖拓扑与影响重估）
 app/schemas.py   Pydantic 请求/响应契约
 app/main.py      FastAPI 路由、错误映射
-tests/           规则、并发、不变量、割接测试（合计 71 项）
+tests/           规则、并发、不变量、割接、依赖与影响测试（合计 92 项）
 ```
 
 设计取舍：故障内区域复发按“轮次”而不是另开故障，因此旧回执天然有轮次边界；
 轮次号在全故障内单调，回执全局唯一。割接与故障共用同一 SQLite 与写锁，
 预约/规则/开工/归还/信号按提交顺序取得一致先后；失败一律在事务内回滚，绝不
 留下半张单。实际占用单独记在 `cutover_ticket_area.occupied`，与日历窗口解耦，
-因此提前归还、窗口到期、服务重启都不会误释放或误保留占用。写串行化换取确定
+因此提前归还、窗口到期、服务重启都不会误释放或误保留占用。依赖拓扑只允许
+有向无环，批量变更先整体校验再落库；影响重估与触发它的变更（故障开立/结束、
+依赖批量变更）在同一事务内完成，因此影响时段永远与拓扑和故障状态一致。
+已结束的影响时段只增不改，是后续复盘的事实来源。写串行化换取确定
 顺序，读用普通事务，并发读不受阻塞。

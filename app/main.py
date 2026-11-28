@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
@@ -26,11 +26,16 @@ from .schemas import (
     ConfirmOut,
     CutoverCalendarOut,
     CutoverStatusOut,
+    DependencyBatchIn,
+    DependencyBatchOut,
+    DependencyListOut,
     ErrorResponse,
     EventView,
     FindingIn,
     FindingOut,
+    ImpactPeriodView,
     IncidentView,
+    ProductImpactsOut,
     QueueView,
     RedundancyGroupIn,
     RedundancyGroupView,
@@ -45,9 +50,12 @@ from .schemas import (
     TicketStartOut,
     TicketView,
 )
-from .service import Coordinator, CutoverCoordinator, DomainError
+from .service import Coordinator, CutoverCoordinator, DependencyCoordinator, DomainError
 
 DB_PATH = os.environ.get("COORDINATOR_DB", str(Path(__file__).resolve().parent.parent / "data" / "coordinator.db"))
+
+# 影响时段查询的状态过滤：active=仍在影响中，ended=已结束，all=全部。
+ImpactStatus = Literal["active", "ended", "all"]
 
 
 def create_app(db_path: Optional[str] = None) -> FastAPI:
@@ -55,18 +63,21 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     database = Database(db_path or DB_PATH)
     coordinator = Coordinator(database)
     cutover = CutoverCoordinator(database)
+    dependencies = DependencyCoordinator(database)
 
     app = FastAPI(
         title="生产值班 - 故障响应协调器",
-        version="1.1.0",
+        version="1.2.0",
         description=(
             "同一产品的告警信号（按 seq 单调递增）、区域责任团队、值班领用、"
-            "恢复待确认与故障结案；以及计划割接的预约、开工放行与逐区归还。"
+            "恢复待确认与故障结案；计划割接的预约、开工放行与逐区归还；"
+            "跨产品服务依赖维护与故障影响时段查询。"
             "纯本地协调，不探测、不外发消息，也不实际执行割接。"
         ),
     )
     app.state.coordinator = coordinator
     app.state.cutover = cutover
+    app.state.dependencies = dependencies
     app.state.database = database
 
     @app.exception_handler(DomainError)
@@ -330,7 +341,70 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     ) -> dict:
         return cutover.return_area(product_id, ticket_no, area_id, body.model_dump())
 
+    # ---------------------------------------------------------- 故障影响（产品维度）
+    @router.get(
+        "/impacts",
+        response_model=ProductImpactsOut,
+        summary="本产品作为受影响方的影响时段（标明根故障产品与故障 ID）",
+    )
+    def product_impacts(
+        product_id: str, status: ImpactStatus = Query(default="all")
+    ) -> dict:
+        return dependencies.impacts_for_product(product_id, status)
+
+    @router.get(
+        "/impacts/caused",
+        response_model=ProductImpactsOut,
+        summary="本产品活动/历史故障沿依赖关系影响了哪些其他产品",
+    )
+    def product_impacts_caused(
+        product_id: str, status: ImpactStatus = Query(default="all")
+    ) -> dict:
+        return dependencies.impacts_caused(product_id, status)
+
     app.include_router(router)
+
+    # ---------------------------------------------------- 服务依赖（跨产品）
+    deps_router = APIRouter(prefix="/api/v1")
+
+    @deps_router.get(
+        "/dependencies",
+        response_model=DependencyListOut,
+        summary="依赖边列表（可按相关产品过滤）",
+    )
+    def list_dependencies(product_id: Optional[str] = Query(default=None)) -> dict:
+        return dependencies.list_edges(product_id)
+
+    @deps_router.post(
+        "/dependencies",
+        response_model=DependencyBatchOut,
+        responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        summary="整批应用依赖变更（全部生效或全部不生效；拒绝成环）",
+    )
+    def apply_dependencies(body: DependencyBatchIn) -> dict:
+        return dependencies.apply_batch(body.model_dump())
+
+    @deps_router.get(
+        "/impacts",
+        response_model=list[ImpactPeriodView],
+        summary="全局影响时段查询（可按产品/根故障过滤）",
+    )
+    def list_impacts(
+        status: ImpactStatus = Query(default="all"),
+        product_id: Optional[str] = Query(default=None),
+        root_product_id: Optional[str] = Query(default=None),
+        incident_id: Optional[int] = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> list[dict]:
+        return dependencies.list_impacts(
+            status=status,
+            product_id=product_id,
+            root_product_id=root_product_id,
+            incident_id=incident_id,
+            limit=limit,
+        )
+
+    app.include_router(deps_router)
 
     @app.get("/healthz", summary="健康检查")
     def healthz() -> dict:

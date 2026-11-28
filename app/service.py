@@ -108,6 +108,171 @@ def _event(
     ).lastrowid
 
 
+# ---------------------------------------------------------------- 服务依赖与故障影响
+#
+# 边 (dependent, dependency) 表示 “dependent 依赖 dependency”：dependency 的
+# 活动故障沿依赖的反方向传播，影响所有直接/传递依赖它的产品。影响按
+# (受影响产品, 根故障产品, 根故障 ID) 记录为时段：
+#   * 故障开立时，为当前拓扑下每个依赖者开启时段（start_reason=incident_opened）；
+#   * 依赖批量变更后立即全量重估：路径消失的时段关闭、路径出现的时段开启
+#     （reason=topology_changed）；
+#   * 故障结束时，以其为根的全部开放时段关闭（end_reason=incident_ended）。
+# 已结束时段是历史事实，重估只关闭/开启时段，绝不改写或删除历史行；
+# 同一产品可同时被多个故障影响，互不清除。
+
+IMPACT_INCIDENT_OPENED = "incident_opened"
+IMPACT_INCIDENT_ENDED = "incident_ended"
+IMPACT_TOPOLOGY_CHANGED = "topology_changed"
+
+
+def _dependency_edges(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return _many(
+        conn,
+        "SELECT dependent_product, dependency_product, created_at"
+        " FROM dependency_edge ORDER BY dependent_product, dependency_product",
+    )
+
+
+def _dependents_index(edges: list[sqlite3.Row]) -> dict[str, set[str]]:
+    """被依赖方 -> 直接依赖它的产品集合（影响传播方向）。"""
+    dependents_of: dict[str, set[str]] = {}
+    for edge in edges:
+        dependents_of.setdefault(edge["dependency_product"], set()).add(
+            edge["dependent_product"]
+        )
+    return dependents_of
+
+
+def _reachable_dependents(
+    dependents_of: dict[str, set[str]], root_product: str
+) -> set[str]:
+    """所有（传递）依赖 root_product 的产品；不含 root 本身。"""
+    seen: set[str] = set()
+    stack = [root_product]
+    while stack:
+        node = stack.pop()
+        for dependent in dependents_of.get(node, ()):
+            if dependent == root_product or dependent in seen:
+                continue
+            seen.add(dependent)
+            stack.append(dependent)
+    return seen
+
+
+def _recompute_impacts(conn: sqlite3.Connection, now: str, reason: str) -> dict:
+    """全量重估所有活动故障的直接及传递影响，返回开启/关闭的时段数。
+
+    期望状态 = 对每个开放故障，当前拓扑下每个（传递）依赖根产品的产品都应有
+    一条开放时段。与库中开放时段做差集：多出来的关闭、缺失的开启。整个重估
+    在调用方的写事务内完成，与触发它的变更同生共死。
+    """
+    dependents_of = _dependents_index(_dependency_edges(conn))
+    desired: set[tuple[str, str, int]] = set()
+    for incident in _many(
+        conn, "SELECT id, product_id FROM incident WHERE status='open'"
+    ):
+        root = incident["product_id"]
+        for product in _reachable_dependents(dependents_of, root):
+            desired.add((product, root, incident["id"]))
+
+    open_periods = _many(conn, "SELECT * FROM impact_period WHERE ended_at IS NULL")
+    current = {
+        (row["product_id"], row["root_product_id"], row["incident_id"]): row
+        for row in open_periods
+    }
+
+    ended = 0
+    if reason == IMPACT_INCIDENT_ENDED:
+        end_reason = IMPACT_INCIDENT_ENDED
+    else:
+        end_reason = IMPACT_TOPOLOGY_CHANGED
+    for key in sorted(current):
+        if key in desired:
+            continue
+        row = current[key]
+        conn.execute(
+            "UPDATE impact_period SET ended_at=?, end_reason=?, updated_at=?"
+            " WHERE id=?",
+            (now, end_reason, now, row["id"]),
+        )
+        _event(
+            conn,
+            row["product_id"],
+            "impact_ended",
+            detail={
+                "impact_id": row["id"],
+                "root_product_id": row["root_product_id"],
+                "incident_id": row["incident_id"],
+                "started_at": row["started_at"],
+                "ended_at": now,
+                "end_reason": end_reason,
+            },
+        )
+        ended += 1
+
+    started = 0
+    start_reason = (
+        IMPACT_INCIDENT_OPENED if reason == IMPACT_INCIDENT_OPENED else IMPACT_TOPOLOGY_CHANGED
+    )
+    for product, root, incident_id in sorted(desired - current.keys()):
+        impact_id = conn.execute(
+            "INSERT INTO impact_period(product_id, root_product_id, incident_id,"
+            " started_at, ended_at, start_reason, end_reason, created_at, updated_at)"
+            " VALUES (?,?,?,?,NULL,?,NULL,?,?)",
+            (product, root, incident_id, now, start_reason, now, now),
+        ).lastrowid
+        _event(
+            conn,
+            product,
+            "impact_started",
+            detail={
+                "impact_id": impact_id,
+                "root_product_id": root,
+                "incident_id": incident_id,
+                "started_at": now,
+                "start_reason": start_reason,
+            },
+        )
+        started += 1
+    return {"started": started, "ended": ended}
+
+
+def _find_cycle(edges: set[tuple[str, str]]) -> Optional[list[str]]:
+    """检测依赖图中的有向环；返回构成环的产品序列（首尾相同），无环返回 None。
+
+    边方向为 dependent -> dependency（“依赖于”），自环视为长度为 1 的环。
+    """
+    adjacency: dict[str, list[str]] = {}
+    for dependent, dependency in edges:
+        adjacency.setdefault(dependent, []).append(dependency)
+    for neighbours in adjacency.values():
+        neighbours.sort()
+    color: dict[str, int] = {}  # 0=未访问 1=在栈上 2=已完成
+    stack: list[str] = []
+
+    def visit(node: str) -> Optional[list[str]]:
+        color[node] = 1
+        stack.append(node)
+        for nxt in adjacency.get(node, []):
+            state = color.get(nxt, 0)
+            if state == 1:
+                return stack[stack.index(nxt):] + [nxt]
+            if state == 0:
+                found = visit(nxt)
+                if found is not None:
+                    return found
+        stack.pop()
+        color[node] = 2
+        return None
+
+    for node in sorted(adjacency):
+        if color.get(node, 0) == 0:
+            found = visit(node)
+            if found is not None:
+                return found
+    return None
+
+
 # ---------------------------------------------------------------- 计划割接
 #
 # 与告警/故障共用同一数据库与写锁：预约、规则变更、开工、归还和信号写入都
@@ -1400,6 +1565,8 @@ class Coordinator:
             incident_id=incident_id,
             detail={"alert_id": config["alert_id"], "seq": seq},
         )
+        # 新故障立即按当前依赖拓扑评估对其他产品的影响。
+        _recompute_impacts(conn, now, IMPACT_INCIDENT_OPENED)
         return _one(conn, "SELECT * FROM incident WHERE id=?", (incident_id,))
 
     def _active_alerts(self, conn: sqlite3.Connection, product_id: str) -> list[sqlite3.Row]:
@@ -1638,6 +1805,8 @@ class Coordinator:
             incident_id=incident["id"],
             detail={"ended_at": now},
         )
+        # 故障结束：以它为根的全部影响时段关闭；其他活动故障造成的影响保留。
+        _recompute_impacts(conn, now, IMPACT_INCIDENT_ENDED)
 
     # ---------------------------------------------------------------- claims
     def claim(
@@ -2333,6 +2502,54 @@ class Coordinator:
                         f"{row['area_id']}: confirmed while signal {row['alert_id']} active"
                     )
 
+            # 影响时段不变量：
+            # 1) 开放时段的根故障必须仍在进行；
+            # 2) 开放时段必须仍存在从受影响产品到根产品的依赖路径；
+            # 3) 本产品开放故障的每个（传递）依赖者都必须已有开放时段。
+            dependents_of = _dependents_index(_dependency_edges(conn))
+            for period in _many(
+                conn,
+                "SELECT * FROM impact_period WHERE product_id=?"
+                " AND ended_at IS NULL",
+                (product_id,),
+            ):
+                root_incident = _one(
+                    conn, "SELECT * FROM incident WHERE id=?", (period["incident_id"],)
+                )
+                if (
+                    root_incident is None
+                    or root_incident["status"] != "open"
+                    or root_incident["product_id"] != period["root_product_id"]
+                ):
+                    problems.append(
+                        f"impact {period['id']}: root incident not open"
+                    )
+                    continue
+                reachable = _reachable_dependents(dependents_of, period["root_product_id"])
+                if product_id not in reachable:
+                    problems.append(
+                        f"impact {period['id']}: dependency path to"
+                        f" {period['root_product_id']} no longer exists"
+                    )
+            for incident_row in _many(
+                conn,
+                "SELECT id, product_id FROM incident WHERE product_id=?"
+                " AND status='open'",
+                (product_id,),
+            ):
+                for dependent in _reachable_dependents(dependents_of, product_id):
+                    missing = _one(
+                        conn,
+                        "SELECT 1 FROM impact_period WHERE product_id=?"
+                        " AND root_product_id=? AND incident_id=? AND ended_at IS NULL",
+                        (dependent, product_id, incident_row["id"]),
+                    )
+                    if missing is None:
+                        problems.append(
+                            f"incident {incident_row['id']}: missing open impact"
+                            f" for dependent {dependent}"
+                        )
+
             view = self._incident_view(conn, product_id)
             return {
                 "product_id": product_id,
@@ -2340,3 +2557,214 @@ class Coordinator:
                 "incident_status": view["status"],
                 "problems": problems,
             }
+
+
+class DependencyCoordinator:
+    """服务依赖拓扑维护与故障影响查询。
+
+    与告警/故障、割接共用同一个 Database 与写锁：批量依赖变更、故障开立/
+    结束都在 BEGIN IMMEDIATE 下串行提交，影响重估与触发它的变更在同一事务
+    内完成，因此影响时段与拓扑、故障状态始终一致。
+    """
+
+    def __init__(self, database: Database):
+        self.db = database
+
+    # ------------------------------------------------------------- 依赖维护
+    def apply_batch(self, data: dict) -> dict:
+        """整批应用依赖变更：全部生效或全部不生效。
+
+        结果边集合 = (当前边 − remove) ∪ add；同一批里先删后加。校验（产品
+        存在、无环）全部通过才写入任何一条边；随后立即重估所有活动故障的
+        影响。重复添加/删除不存在的边是幂等空操作。
+        """
+        adds = [(e["dependent"], e["dependency"]) for e in data.get("add") or []]
+        removes = [(e["dependent"], e["dependency"]) for e in data.get("remove") or []]
+        with self.db.write() as conn:
+            known = self._known_products(conn)
+            # 只校验新增边：删除边只会收缩拓扑（不可能成环），且必须允许清理
+            # 那些端点产品后来已删除全部告警配置的旧边。
+            unknown = sorted({p for edge in adds for p in edge} - known)
+            if unknown:
+                raise DomainError(
+                    404,
+                    "unknown_product",
+                    "依赖关系只能连接已存在的产品（有告警配置或故障记录）",
+                    {"unknown_products": unknown},
+                )
+            current = {
+                (row["dependent_product"], row["dependency_product"])
+                for row in _dependency_edges(conn)
+            }
+            new_edges = (current - set(removes)) | set(adds)
+            cycle = _find_cycle(new_edges)
+            if cycle is not None:
+                raise _conflict(
+                    "dependency_cycle",
+                    "依赖变更会形成循环依赖，整批变更已拒绝",
+                    {"cycle": cycle},
+                )
+            actually_removed = sorted(current & set(removes))
+            actually_added = sorted(set(adds) - current)
+            now = utc_now()
+            for dependent, dependency in actually_removed:
+                conn.execute(
+                    "DELETE FROM dependency_edge WHERE dependent_product=?"
+                    " AND dependency_product=?",
+                    (dependent, dependency),
+                )
+            for dependent, dependency in actually_added:
+                conn.execute(
+                    "INSERT INTO dependency_edge(dependent_product,"
+                    " dependency_product, created_at) VALUES (?,?,?)",
+                    (dependent, dependency, now),
+                )
+            # 拓扑变化立即重估所有活动故障的直接及传递影响。
+            stats = _recompute_impacts(conn, utc_now(), IMPACT_TOPOLOGY_CHANGED)
+            for action, edges in (("added", actually_added), ("removed", actually_removed)):
+                for dependent, dependency in edges:
+                    for product in {dependent, dependency}:
+                        _event(
+                            conn,
+                            product,
+                            "dependency_updated",
+                            detail={
+                                "action": action,
+                                "dependent": dependent,
+                                "dependency": dependency,
+                            },
+                        )
+            return {
+                "applied": True,
+                "added": [self._edge_pair(e) for e in actually_added],
+                "removed": [self._edge_pair(e) for e in actually_removed],
+                "impacts_started": stats["started"],
+                "impacts_ended": stats["ended"],
+                "edges": self._edge_views(conn),
+            }
+
+    @staticmethod
+    def _edge_pair(edge: tuple[str, str]) -> dict:
+        return {"dependent": edge[0], "dependency": edge[1]}
+
+    def _known_products(self, conn: sqlite3.Connection) -> set[str]:
+        """已存在的产品：有任一告警配置或故障记录（含历史）。"""
+        known = {
+            row[0]
+            for row in conn.execute("SELECT DISTINCT product_id FROM alert_config")
+        }
+        known |= {
+            row[0]
+            for row in conn.execute("SELECT DISTINCT product_id FROM incident")
+        }
+        return known
+
+    def _edge_views(
+        self, conn: sqlite3.Connection, product_id: Optional[str] = None
+    ) -> list[dict]:
+        rows = _dependency_edges(conn)
+        views = []
+        for row in rows:
+            if product_id is not None and product_id not in (
+                row["dependent_product"],
+                row["dependency_product"],
+            ):
+                continue
+            views.append(
+                {
+                    "dependent": row["dependent_product"],
+                    "dependency": row["dependency_product"],
+                    "created_at": row["created_at"],
+                }
+            )
+        return views
+
+    def list_edges(self, product_id: Optional[str] = None) -> dict:
+        with self.db.read() as conn:
+            edges = self._edge_views(conn, product_id)
+            products = sorted({p for e in edges for p in (e["dependent"], e["dependency"])})
+            return {"edges": edges, "products": products}
+
+    # ------------------------------------------------------------- 影响查询
+    @staticmethod
+    def _impact_view(row: sqlite3.Row) -> dict:
+        return {
+            "impact_id": row["id"],
+            "product_id": row["product_id"],
+            "root_product_id": row["root_product_id"],
+            "incident_id": row["incident_id"],
+            "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+            "active": row["ended_at"] is None,
+            "start_reason": row["start_reason"],
+            "end_reason": row["end_reason"],
+        }
+
+    @staticmethod
+    def _status_clause(status: str) -> str:
+        if status == "active":
+            return " AND ended_at IS NULL"
+        if status == "ended":
+            return " AND ended_at IS NOT NULL"
+        return ""
+
+    def impacts_for_product(self, product_id: str, status: str = "all") -> dict:
+        """某产品作为受影响方的影响时段（标明根故障产品与故障 ID）。"""
+        with self.db.read() as conn:
+            rows = _many(
+                conn,
+                "SELECT * FROM impact_period WHERE product_id=?"
+                + self._status_clause(status)
+                + " ORDER BY id",
+                (product_id,),
+            )
+            impacts = [self._impact_view(r) for r in rows]
+            return {
+                "product_id": product_id,
+                "impacts": impacts,
+                "active_impacts": [i for i in impacts if i["active"]],
+            }
+
+    def impacts_caused(self, product_id: str, status: str = "all") -> dict:
+        """某产品作为根故障方造成的影响时段（该故障正影响哪些其他产品）。"""
+        with self.db.read() as conn:
+            rows = _many(
+                conn,
+                "SELECT * FROM impact_period WHERE root_product_id=?"
+                + self._status_clause(status)
+                + " ORDER BY id",
+                (product_id,),
+            )
+            impacts = [self._impact_view(r) for r in rows]
+            return {
+                "product_id": product_id,
+                "impacts": impacts,
+                "affected_products": sorted(
+                    {i["product_id"] for i in impacts if i["active"]}
+                ),
+            }
+
+    def list_impacts(
+        self,
+        status: str = "all",
+        product_id: Optional[str] = None,
+        root_product_id: Optional[str] = None,
+        incident_id: Optional[int] = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """全局影响时段查询，可按受影响产品/根故障产品/根故障过滤。"""
+        sql = "SELECT * FROM impact_period WHERE 1=1"
+        params: list = []
+        if product_id is not None:
+            sql += " AND product_id=?"
+            params.append(product_id)
+        if root_product_id is not None:
+            sql += " AND root_product_id=?"
+            params.append(root_product_id)
+        if incident_id is not None:
+            sql += " AND incident_id=?"
+            params.append(incident_id)
+        sql += self._status_clause(status) + " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self.db.read() as conn:
+            return [self._impact_view(r) for r in _many(conn, sql, tuple(params))]

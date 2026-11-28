@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "生产值班 - 故障响应协调器",
-    "description": "同一产品的告警信号（按 seq 单调递增）、区域责任团队、值班领用、恢复待确认与故障结案；以及计划割接的预约、开工放行与逐区归还。纯本地协调，不探测、不外发消息，也不实际执行割接。",
-    "version": "1.1.0"
+    "description": "同一产品的告警信号（按 seq 单调递增）、区域责任团队、值班领用、恢复待确认与故障结案；计划割接的预约、开工放行与逐区归还；跨产品服务依赖维护与故障影响时段查询。纯本地协调，不探测、不外发消息，也不实际执行割接。",
+    "version": "1.2.0"
   },
   "paths": {
     "/api/v1/products/{product_id}/alerts/{alert_id}": {
@@ -1572,6 +1572,325 @@
         }
       }
     },
+    "/api/v1/products/{product_id}/impacts": {
+      "get": {
+        "summary": "本产品作为受影响方的影响时段（标明根故障产品与故障 ID）",
+        "operationId": "product_impacts_api_v1_products__product_id__impacts_get",
+        "parameters": [
+          {
+            "name": "product_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Product Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "ended",
+                "all"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductImpactsOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{product_id}/impacts/caused": {
+      "get": {
+        "summary": "本产品活动/历史故障沿依赖关系影响了哪些其他产品",
+        "operationId": "product_impacts_caused_api_v1_products__product_id__impacts_caused_get",
+        "parameters": [
+          {
+            "name": "product_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Product Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "ended",
+                "all"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductImpactsOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dependencies": {
+      "get": {
+        "summary": "依赖边列表（可按相关产品过滤）",
+        "operationId": "list_dependencies_api_v1_dependencies_get",
+        "parameters": [
+          {
+            "name": "product_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Product Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DependencyListOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "整批应用依赖变更（全部生效或全部不生效；拒绝成环）",
+        "operationId": "apply_dependencies_api_v1_dependencies_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DependencyBatchIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DependencyBatchOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/impacts": {
+      "get": {
+        "summary": "全局影响时段查询（可按产品/根故障过滤）",
+        "operationId": "list_impacts_api_v1_impacts_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "ended",
+                "all"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Status"
+            }
+          },
+          {
+            "name": "product_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Product Id"
+            }
+          },
+          {
+            "name": "root_product_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Root Product Id"
+            }
+          },
+          {
+            "name": "incident_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Incident Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ImpactPeriodView"
+                  },
+                  "title": "Response List Impacts Api V1 Impacts Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "summary": "健康检查",
@@ -2797,6 +3116,144 @@
         ],
         "title": "CutoverStatusOut"
       },
+      "DependencyBatchIn": {
+        "properties": {
+          "add": {
+            "items": {
+              "$ref": "#/components/schemas/DependencyEdgeIn"
+            },
+            "type": "array",
+            "title": "Add",
+            "default": []
+          },
+          "remove": {
+            "items": {
+              "$ref": "#/components/schemas/DependencyEdgeIn"
+            },
+            "type": "array",
+            "title": "Remove",
+            "default": []
+          }
+        },
+        "type": "object",
+        "title": "DependencyBatchIn",
+        "description": "整批依赖变更：全部生效或全部不生效；同一批内先删后加。"
+      },
+      "DependencyBatchOut": {
+        "properties": {
+          "applied": {
+            "type": "boolean",
+            "title": "Applied"
+          },
+          "added": {
+            "items": {
+              "$ref": "#/components/schemas/DependencyEdgeIn"
+            },
+            "type": "array",
+            "title": "Added"
+          },
+          "removed": {
+            "items": {
+              "$ref": "#/components/schemas/DependencyEdgeIn"
+            },
+            "type": "array",
+            "title": "Removed"
+          },
+          "impacts_started": {
+            "type": "integer",
+            "title": "Impacts Started"
+          },
+          "impacts_ended": {
+            "type": "integer",
+            "title": "Impacts Ended"
+          },
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/DependencyEdgeView"
+            },
+            "type": "array",
+            "title": "Edges"
+          }
+        },
+        "type": "object",
+        "required": [
+          "applied",
+          "added",
+          "removed",
+          "impacts_started",
+          "impacts_ended",
+          "edges"
+        ],
+        "title": "DependencyBatchOut"
+      },
+      "DependencyEdgeIn": {
+        "properties": {
+          "dependent": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Dependent"
+          },
+          "dependency": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Dependency"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dependent",
+          "dependency"
+        ],
+        "title": "DependencyEdgeIn",
+        "description": "一条依赖边：dependent 依赖 dependency（dependency 故障可能影响 dependent）。"
+      },
+      "DependencyEdgeView": {
+        "properties": {
+          "dependent": {
+            "type": "string",
+            "title": "Dependent"
+          },
+          "dependency": {
+            "type": "string",
+            "title": "Dependency"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dependent",
+          "dependency",
+          "created_at"
+        ],
+        "title": "DependencyEdgeView"
+      },
+      "DependencyListOut": {
+        "properties": {
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/DependencyEdgeView"
+            },
+            "type": "array",
+            "title": "Edges"
+          },
+          "products": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Products"
+          }
+        },
+        "type": "object",
+        "required": [
+          "edges",
+          "products"
+        ],
+        "title": "DependencyListOut"
+      },
       "ErrorBody": {
         "properties": {
           "code": {
@@ -3026,6 +3483,82 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "ImpactPeriodView": {
+        "properties": {
+          "impact_id": {
+            "type": "integer",
+            "title": "Impact Id"
+          },
+          "product_id": {
+            "type": "string",
+            "title": "Product Id"
+          },
+          "root_product_id": {
+            "type": "string",
+            "title": "Root Product Id"
+          },
+          "incident_id": {
+            "type": "integer",
+            "title": "Incident Id"
+          },
+          "started_at": {
+            "type": "string",
+            "title": "Started At"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
+          "start_reason": {
+            "type": "string",
+            "enum": [
+              "incident_opened",
+              "topology_changed"
+            ],
+            "title": "Start Reason"
+          },
+          "end_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "incident_ended",
+                  "topology_changed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "impact_id",
+          "product_id",
+          "root_product_id",
+          "incident_id",
+          "started_at",
+          "ended_at",
+          "active",
+          "start_reason",
+          "end_reason"
+        ],
+        "title": "ImpactPeriodView",
+        "description": "影响时段 [started_at, ended_at)；ended_at 为空表示仍在影响中。"
+      },
       "IncidentView": {
         "properties": {
           "product_id": {
@@ -3144,6 +3677,55 @@
           "incident_count"
         ],
         "title": "IncidentView"
+      },
+      "ProductImpactsOut": {
+        "properties": {
+          "product_id": {
+            "type": "string",
+            "title": "Product Id"
+          },
+          "impacts": {
+            "items": {
+              "$ref": "#/components/schemas/ImpactPeriodView"
+            },
+            "type": "array",
+            "title": "Impacts"
+          },
+          "active_impacts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ImpactPeriodView"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Impacts"
+          },
+          "affected_products": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Affected Products"
+          }
+        },
+        "type": "object",
+        "required": [
+          "product_id",
+          "impacts"
+        ],
+        "title": "ProductImpactsOut"
       },
       "QueueView": {
         "properties": {
