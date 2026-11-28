@@ -27,6 +27,9 @@ python3 main.py                       # 或 uvicorn app.main:app --reload
 | 区域轮次 round | 一次故障内每个受影响区域按轮次推进，用于处理“结案后又复发”。 |
 | 领用 claim | 同一轮只能有一个受理中的团队；责任变化可撤销。 |
 | 排查事实 finding | 登记在轮次上，领用被撤销后仍保留。 |
+| 冗余组 group | 一组互为备用的区域 + 至少保留的可用区域数；同一区域可属于多组。 |
+| 割接单 ticket | 产品内唯一单号，需要同时停用的区域与 UTC 左闭右开窗口。 |
+| 实际占用 occupancy | 开工后逐区占用；只有现场显式归还才释放。 |
 
 ### 状态机（每个区域轮次）
 
@@ -70,6 +73,41 @@ python3 main.py                       # 或 uvicorn app.main:app --reload
    配置变更按提交顺序取得一致先后；每次变更写入 `event` 流水，`event_id` 即
    产品内操作顺序。`GET /events` 可核对。
 
+### 计划割接
+
+割接只协调值班人员与日历，**不执行任何割接命令、不发送外部消息**。窗口一律为
+UTC 左闭右开 `[window_start, window_end)`；交错比较按毫秒精度，时间写为
+ISO-8601（无时区按 UTC 处理）。
+
+1. **冗余组**：每组给定成员区域与 `min_available`。同一区域可属于多组。组的
+   成员/下限变更若会破坏“已接受预约的剩余窗口”或“当前实际占用（未归还区域）”的
+   下限，返回 `409 group_change_breaks_availability`，整笔变更不落地；删除尚未
+   归还区域会返回 `409 group_change_breaks_actual_occupancy`。
+2. **预约**：单号在产品内唯一；整单接受或拒绝。窗口内任一时刻同一区域不能被两单
+   同时预留（左闭右开，恰好相接不算冲突）；各组在窗口内**每一时刻**扣除所有预留
+   区域后都必须达到下限。拒绝时 `error.detail` 同时给出 `conflict_areas`（冲突
+   区域）与 `violating_groups`（不达标冗余组）。预约期间的活动告警不阻塞预约，
+   也**不会**被外推到未来；已到期窗口（`end <= now`）返回 `400 window_in_past`。
+3. **改期 / 撤销**：仅限未开工单。改期重新完整校验，失败时原预约（窗口/版本）
+   保持不变；成功则 `version+1`。已开工单即使已提前归还全部区域，也不可改期、
+   不可撤销，日历仍保留原窗口。
+4. **开工放行**：现场凭**当前预约版本** `POST …/start`。此刻再核对：请求版本与
+   当前版本一致；当前时间落在窗口内；目标区域无活动告警（仅“活动信号”算数，
+   已恢复待确认的轮次不算）、未被其他已开工单实际占用；对包含任一目标区域的
+   冗余组，以“当前活动告警区域 ∪ 所有实际尚未归还区域 ∪ 本次目标区域”扣减后
+   仍达下限。全部通过才发 `credential` 并占用整单区域；任一失败整单不动。
+   重送已成功的开工请求（同版本）只返回原结果，不重置任何归还状态；其他版本
+   返回 `409 stale_ticket_version`。
+5. **逐区归还**：`POST …/areas/{area_id}/return`，必须携带该单 `credential`。
+   目标区当下无活动告警才可归还；归还只释放该区，其他区仍占用。清除告警、
+   到达原定结束时间、服务重启都不会代替归还。重复归还幂等（`replayed=true`，
+   不产生新变更），旧凭据不能释放后一单的占用。日历窗口不因提前归还而缩短。
+6. **告警照常受理**：割接占用/预约都不影响告警写入与故障响应；`GET /cutovers/
+   status` 与 `/check` 之外的视图互不阻塞。`GET /cutovers/status` 会列出当前
+   `below_minimum` 的冗余组及其 `shortfall`。
+7. **并发**：预约、规则变更、开工、归还与告警写入都在同库 `BEGIN IMMEDIATE`
+   下串行提交，按提交顺序得到一致结果；可据 `event` 流水核对先后。
+
 ## API 摘要
 
 所有路径前缀 `/api/v1/products/{product_id}`。
@@ -89,11 +127,45 @@ python3 main.py                       # 或 uvicorn app.main:app --reload
 | GET | `/areas/{area_id}` | 区域交接状态、历史轮次、事实、领用记录 |
 | GET | `/events` | 操作流水（一致先后） |
 | GET | `/check` | 只读核心不变量检查 |
+| PUT | `/redundancy-groups/{group_id}` | 新增/修改冗余组 `{min_available, areas?, name?}` |
+| DELETE | `/redundancy-groups/{group_id}` | 删除冗余组 |
+| GET | `/redundancy-groups` | 冗余组、当前可用数与是否低于下限 |
+| POST | `/cutovers` | 预约 `{ticket_no, areas, window_start, window_end, title?, created_by?}` |
+| GET | `/cutovers?status=` | 预约单列表 |
+| GET | `/cutovers/calendar?start=&end=` | 日历（已开工提前归还仍占原窗口） |
+| GET | `/cutovers/status` | 割接总览 + 低于下限的冗余组 + 未归还占用 |
+| GET | `/cutovers/{ticket_no}` | 预约版本、开工状态、逐区归还状态、割接事件 |
+| POST | `/cutovers/{ticket_no}/reschedule` | 改期 `{window_start, window_end}`（仅未开工） |
+| POST | `/cutovers/{ticket_no}/cancel` | 撤销 `{reason?}`（仅未开工） |
+| POST | `/cutovers/{ticket_no}/start` | 开工 `{version, operator?, areas?}`，返回 `credential` |
+| POST | `/cutovers/{ticket_no}/areas/{area_id}/return` | 归还 `{credential, operator?}` |
 
-错误体统一为 `{"error": {"code": "...", "message": "..."}}`。
-常见错误码：`team_not_eligible`(403)、`last_accepter_only`(403)、
+错误体统一为 `{"error": {"code": "...", "message": "...", "detail": {...}?}}`。
+`detail` 仅在需要区分冲突区域/不达标冗余组等结构化冲突时出现。
+
+故障响应常见错误码：`team_not_eligible`(403)、`last_accepter_only`(403)、
 `round_already_claimed`、`area_still_covered`、`area_recovered_awaiting_confirmation`、
 `stale_receipt`、`stale_round`、`incident_not_open`（均 409）。
+
+割接常见错误码：
+
+| 错误码 | 状态 | 含义 |
+| --- | --- | --- |
+| `invalid_time` / `invalid_window` / `window_in_past` / `areas_mismatch` | 400 | 输入窗口非法、已到期、开工区域与预约不符 |
+| `ticket_no_exists` | 409 | 产品内单号重复 |
+| `reservation_conflict` | 409 | 窗口内同区已被其他预约预留（`detail.conflict_areas`） |
+| `redundancy_below_minimum` | 409 | 扣减后冗余组低于下限（`detail.violating_groups`） |
+| `reservation_rejected` | 409 | 同时存在冲突区域与不达标冗余组 |
+| `ticket_started` / `ticket_cancelled` | 409 | 已开工/已撤销单不可改期、撤销或开工 |
+| `stale_ticket_version` | 409 | 开工版本不是当前/开工时的预约版本 |
+| `outside_window` | 409 | 当前不在预约窗口内 |
+| `target_area_alert_active` | 409 | 目标区域当前有活动告警 |
+| `area_occupied_by_cutover` | 409 | 目标区域已被其他已开工单实际占用 |
+| `area_alert_active` | 409 | 归还时目标区域仍有活动告警 |
+| `invalid_credential` | 403 | 归还凭据无效或不属于该单 |
+| `ticket_not_started` | 409 | 未开工单没有可归还区域 |
+| `group_change_breaks_availability` | 409 | 冗余组变更破坏已接受预约或当前实际占用 |
+| `group_change_breaks_actual_occupancy` | 409 | 变更试图移除尚未归还的区域 |
 
 ## 典型流程
 
@@ -123,16 +195,54 @@ curl -s -X POST $B/areas/payments/confirm -H 'content-type: application/json' \
 curl -s $B/incident; curl -s $B/queue; curl -s $B/teams
 ```
 
+### 割接流程
+
+```bash
+B=http://127.0.0.1:8000/api/v1/products/prod-a
+S=$(date -u -d '+10 minutes' +%Y-%m-%dT%H:%M:%SZ)
+E=$(date -u -d '+70 minutes' +%Y-%m-%dT%H:%M:%SZ)
+
+# 1. 冗余组：app-1/app-2/app-3 至少保留 1 个可用
+curl -s -X PUT $B/redundancy-groups/app-tier -H 'content-type: application/json' \
+  -d '{"min_available":1,"areas":["app-1","app-2","app-3"]}'
+
+# 2. 预约（整单接受或拒绝）
+curl -s -X POST $B/cutovers -H 'content-type: application/json' \
+  -d "{\"ticket_no\":\"CT-2026-001\",\"areas\":[\"app-1\",\"app-2\"],\
+\"window_start\":\"$S\",\"window_end\":\"$E\",\"created_by\":\"sre\"}"
+
+# 3. 改期（仅未开工）；失败会保留原窗口/版本
+curl -s -X POST $B/cutovers/CT-2026-001/reschedule -H 'content-type: application/json' \
+  -d "{\"window_start\":\"$S\",\"window_end\":\"$E\"}"
+
+# 4. 现场凭当前 version 开工（在窗口内执行）
+curl -s -X POST $B/cutovers/CT-2026-001/start -H 'content-type: application/json' \
+  -d '{"version":2,"operator":"field-1"}'
+# 返回 {"credential":"CT-…","areas":[…],"replayed":false,…}
+
+# 5. 逐区归还（目标区无活动告警才成功）
+curl -s -X POST $B/cutovers/CT-2026-001/areas/app-1/return \
+  -H 'content-type: application/json' \
+  -d '{"credential":"CT-…","operator":"field-1"}'
+
+# 6. 查询
+curl -s $B/cutovers/status; curl -s $B/cutovers/CT-2026-001
+curl -s "$B/cutovers/calendar?start=$S&end=$E"
+```
+
 ## 实现结构
 
 ```
 app/db.py        SQLite 连接与 schema；写事务 BEGIN IMMEDIATE
-app/service.py   领域状态机（信号、轮次、领用、交接、确认、结案）
+app/service.py   Coordinator（故障状态机）+ CutoverCoordinator（割接协调）
 app/schemas.py   Pydantic 请求/响应契约
 app/main.py      FastAPI 路由、错误映射
-tests/           规则、并发、不变量测试（30 项）
+tests/           规则、并发、不变量、割接测试（合计 71 项）
 ```
 
 设计取舍：故障内区域复发按“轮次”而不是另开故障，因此旧回执天然有轮次边界；
-轮次号在全故障内单调，回执全局唯一。写串行化换取确定顺序，读用普通事务，
-并发读不受阻塞。
+轮次号在全故障内单调，回执全局唯一。割接与故障共用同一 SQLite 与写锁，
+预约/规则/开工/归还/信号按提交顺序取得一致先后；失败一律在事务内回滚，绝不
+留下半张单。实际占用单独记在 `cutover_ticket_area.occupied`，与日历窗口解耦，
+因此提前归还、窗口到期、服务重启都不会误释放或误保留占用。写串行化换取确定
+顺序，读用普通事务，并发读不受阻塞。

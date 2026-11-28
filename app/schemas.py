@@ -251,3 +251,143 @@ class ErrorBody(BaseModel):
 
 class ErrorResponse(BaseModel):
     error: ErrorBody
+
+
+# -------------------------------------------------------------- 计划割接
+class RedundancyGroupIn(BaseModel):
+    """冗余组：成员区域 + 至少保留的可用区域数。areas 省略表示不改成员。"""
+    name: Optional[str] = None
+    min_available: int = Field(ge=0)
+    areas: Optional[list[str]] = None
+
+
+class RedundancyGroupView(BaseModel):
+    product_id: str
+    group_id: str
+    name: Optional[str]
+    min_available: int
+    areas: list[str]
+    occupied_areas: list[str]
+    active_alert_areas: list[str]
+    # 仅扣除未归还占用（规则变更口径）。
+    usable_now: int
+    # 扣除未归还占用与活动告警（查询口径）。
+    available_now: int
+    below_minimum: bool
+    shortfall: int
+    created_at: str
+    updated_at: str
+
+
+class TicketCreateIn(BaseModel):
+    ticket_no: str = Field(min_length=1)
+    title: Optional[str] = None
+    areas: list[str] = Field(min_length=1)
+    area_names: Optional[dict[str, str]] = None
+    window_start: str
+    window_end: str
+    created_by: Optional[str] = None
+
+
+class TicketRescheduleIn(BaseModel):
+    window_start: str
+    window_end: str
+    operator: Optional[str] = None
+
+
+class TicketCancelIn(BaseModel):
+    reason: Optional[str] = None
+    operator: Optional[str] = None
+
+
+class TicketStartIn(BaseModel):
+    version: int = Field(ge=1)
+    operator: Optional[str] = None
+    areas: Optional[list[str]] = None
+
+
+class AreaReturnIn(BaseModel):
+    credential: str = Field(min_length=1)
+    operator: Optional[str] = None
+
+
+class TicketAreaView(BaseModel):
+    area_id: str
+    area_name: Optional[str]
+    occupied: bool
+    returned: bool
+    returned_at: Optional[str]
+    returned_by: Optional[str]
+
+
+class TicketView(BaseModel):
+    product_id: str
+    ticket_no: str
+    title: Optional[str]
+    status: Literal["scheduled", "started", "cancelled"]
+    version: int
+    window_start: str
+    window_end: str
+    created_at: str
+    updated_at: str
+    created_by: Optional[str]
+    started_at: Optional[str]
+    start_version: Optional[int]
+    credential: Optional[str]
+    started_by: Optional[str]
+    cancelled_at: Optional[str]
+    cancel_reason: Optional[str]
+    areas: list[TicketAreaView]
+    area_ids: list[str]
+    occupied_areas: list[str]
+    returned_areas: list[str]
+    all_returned: bool
+
+
+class TicketStartOut(BaseModel):
+    ticket_no: str
+    ticket_status: Literal["scheduled", "started", "cancelled"]
+    version: int
+    start_version: Optional[int]
+    started_at: Optional[str]
+    credential: Optional[str]
+    areas: list[str]
+    replayed: bool
+    ticket: TicketView
+
+
+class AreaReturnOut(BaseModel):
+    ticket_no: str
+    ticket_status: Literal["scheduled", "started", "cancelled"]
+    area: TicketAreaView
+    replayed: bool
+    all_returned: bool
+    ticket: TicketView
+
+
+class CutoverCalendarOut(BaseModel):
+    product_id: str
+    window_start: Optional[str]
+    window_end: Optional[str]
+    entries: list[TicketView]
+
+
+class CutoverStatusOut(BaseModel):
+    product_id: str
+    groups: list[RedundancyGroupView]
+    groups_below_minimum: list[RedundancyGroupView]
+    tickets: list[TicketView]
+    started_tickets: list[TicketView]
+    open_occupancies: list[dict]
+
+
+class CutoverEventView(BaseModel):
+    event_id: int
+    kind: str
+    area_id: Optional[str]
+    detail: Optional[str]
+    created_at: str
+
+
+class TicketDetail(TicketView):
+    events: list[CutoverEventView]

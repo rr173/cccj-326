@@ -108,6 +108,77 @@ CREATE TABLE IF NOT EXISTS event (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS event_product ON event(product_id, id);
+
+-- ---------------------------------------------------------------------------
+-- 计划割接：冗余组、预约单、逐区实际占用。
+-- ---------------------------------------------------------------------------
+
+-- 每个产品可配置多个冗余组；同一区域可属于多个组。
+CREATE TABLE IF NOT EXISTS redundancy_group (
+    product_id   TEXT NOT NULL,
+    group_id     TEXT NOT NULL,
+    name         TEXT,
+    min_available INTEGER NOT NULL CHECK (min_available >= 0),
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (product_id, group_id)
+);
+
+CREATE TABLE IF NOT EXISTS redundancy_group_member (
+    product_id TEXT NOT NULL,
+    group_id   TEXT NOT NULL,
+    area_id    TEXT NOT NULL,
+    PRIMARY KEY (product_id, group_id, area_id),
+    FOREIGN KEY (product_id, group_id)
+        REFERENCES redundancy_group(product_id, group_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS redundancy_member_area
+    ON redundancy_group_member(product_id, area_id);
+
+-- 预约单。version 在每次改期时递增，开工时必须与现场持有的版本一致。
+-- 一经开工（status='started'）就不可改期/撤销，即使区域已提前归还：
+-- window_start/window_end 仍代表日历上的原预约窗口。
+CREATE TABLE IF NOT EXISTS cutover_ticket (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id     TEXT NOT NULL,
+    ticket_no      TEXT NOT NULL,
+    title          TEXT,
+    status         TEXT NOT NULL
+        CHECK (status IN ('scheduled', 'started', 'cancelled')),
+    window_start   TEXT NOT NULL,
+    window_end     TEXT NOT NULL,
+    version        INTEGER NOT NULL,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    created_by     TEXT,
+    started_at     TEXT,
+    start_version  INTEGER,
+    credential     TEXT UNIQUE,
+    started_by     TEXT,
+    cancelled_at   TEXT,
+    cancel_reason  TEXT,
+    UNIQUE (product_id, ticket_no)
+);
+CREATE INDEX IF NOT EXISTS cutover_ticket_product
+    ON cutover_ticket(product_id, id);
+CREATE INDEX IF NOT EXISTS cutover_ticket_window
+    ON cutover_ticket(product_id, window_start, window_end);
+
+CREATE TABLE IF NOT EXISTS cutover_ticket_area (
+    product_id  TEXT NOT NULL,
+    ticket_id   INTEGER NOT NULL REFERENCES cutover_ticket(id) ON DELETE CASCADE,
+    area_id     TEXT NOT NULL,
+    area_name   TEXT,
+    occupied    INTEGER NOT NULL DEFAULT 0 CHECK (occupied IN (0, 1)),
+    returned_at TEXT,
+    returned_by TEXT,
+    PRIMARY KEY (ticket_id, area_id)
+);
+-- 同一产品同一时刻最多一个“实际尚未归还”的占用；数据库兜底。
+CREATE UNIQUE INDEX IF NOT EXISTS cutover_area_one_occupied
+    ON cutover_ticket_area(product_id, area_id) WHERE occupied = 1;
+CREATE INDEX IF NOT EXISTS cutover_area_ticket
+    ON cutover_ticket_area(ticket_id, area_id);
 """
 
 

@@ -17,22 +17,35 @@ from .schemas import (
     AlertConfigOut,
     AlertConfigState,
     AreaDetail,
+    AreaReturnIn,
+    AreaReturnOut,
     CheckView,
     ClaimIn,
     ClaimOut,
     ConfirmIn,
     ConfirmOut,
+    CutoverCalendarOut,
+    CutoverStatusOut,
     ErrorResponse,
     EventView,
     FindingIn,
     FindingOut,
     IncidentView,
     QueueView,
+    RedundancyGroupIn,
+    RedundancyGroupView,
     SignalIn,
     SignalOut,
     TeamsView,
+    TicketCancelIn,
+    TicketCreateIn,
+    TicketDetail,
+    TicketRescheduleIn,
+    TicketStartIn,
+    TicketStartOut,
+    TicketView,
 )
-from .service import Coordinator, DomainError
+from .service import Coordinator, CutoverCoordinator, DomainError
 
 DB_PATH = os.environ.get("COORDINATOR_DB", str(Path(__file__).resolve().parent.parent / "data" / "coordinator.db"))
 
@@ -41,24 +54,28 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     # Database 在首次读写时才真正建库，避免仅 import 就产生文件副作用。
     database = Database(db_path or DB_PATH)
     coordinator = Coordinator(database)
+    cutover = CutoverCoordinator(database)
 
     app = FastAPI(
         title="生产值班 - 故障响应协调器",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "同一产品的告警信号（按 seq 单调递增）、区域责任团队、值班领用、"
-            "恢复待确认与故障结案。纯本地协调，不探测、不外发消息。"
+            "恢复待确认与故障结案；以及计划割接的预约、开工放行与逐区归还。"
+            "纯本地协调，不探测、不外发消息，也不实际执行割接。"
         ),
     )
     app.state.coordinator = coordinator
+    app.state.cutover = cutover
     app.state.database = database
 
     @app.exception_handler(DomainError)
     async def _domain_error(_: Request, exc: DomainError) -> JSONResponse:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={"error": {"code": exc.code, "message": exc.message}},
-        )
+        body: dict = {"error": {"code": exc.code, "message": exc.message}}
+        if exc.detail is not None:
+            # 预约/开工被拒时附带冲突区域与不达标冗余组，便于值班定位。
+            body["error"]["detail"] = exc.detail
+        return JSONResponse(status_code=exc.status_code, content=body)
 
     @app.exception_handler(Exception)
     async def _unexpected(_: Request, exc: Exception) -> JSONResponse:
@@ -193,6 +210,125 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     )
     def check(product_id: str) -> dict:
         return coordinator.check(product_id, app.version)
+
+    # ------------------------------------------------------------ 计划割接
+    @router.put(
+        "/redundancy-groups/{group_id}",
+        response_model=RedundancyGroupView,
+        responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        summary="新增/修改冗余组（成员区域 + 至少保留可用数）",
+    )
+    def put_group(product_id: str, group_id: str, body: RedundancyGroupIn) -> dict:
+        return cutover.put_group(product_id, group_id, body.model_dump())
+
+    @router.delete(
+        "/redundancy-groups/{group_id}",
+        status_code=204,
+        responses={404: {"model": ErrorResponse}},
+        summary="删除冗余组（不涉及任何实际占用）",
+    )
+    def delete_group(product_id: str, group_id: str) -> None:
+        cutover.delete_group(product_id, group_id)
+
+    @router.get(
+        "/redundancy-groups",
+        response_model=list[RedundancyGroupView],
+        summary="冗余组列表及各组当前可用数与是否低于下限",
+    )
+    def list_groups(product_id: str) -> list[dict]:
+        return cutover.list_groups(product_id)
+
+    @router.post(
+        "/cutovers",
+        response_model=TicketView,
+        responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        summary="预约割接（整单接受或拒绝）",
+    )
+    def create_ticket(product_id: str, body: TicketCreateIn) -> dict:
+        return cutover.create_ticket(
+            product_id,
+            body.model_dump(),
+            body.created_by if "created_by" in body.model_fields_set else None,
+        )
+
+    @router.get(
+        "/cutovers",
+        response_model=list[TicketView],
+        summary="预约单列表（可按状态过滤）",
+    )
+    def list_tickets(product_id: str, status: Optional[str] = Query(default=None)) -> list[dict]:
+        return cutover.list_tickets(product_id, status=status)
+
+    @router.get(
+        "/cutovers/calendar",
+        response_model=CutoverCalendarOut,
+        summary="割接日历：仍占窗口的预约（已开工提前归还也保留原窗口）",
+    )
+    def cutover_calendar(
+        product_id: str,
+        start: Optional[str] = Query(default=None),
+        end: Optional[str] = Query(default=None),
+    ) -> dict:
+        return cutover.calendar_view(product_id, start, end)
+
+    @router.get(
+        "/cutovers/status",
+        response_model=CutoverStatusOut,
+        summary="割接总览：各单状态与各冗余组是否低于下限",
+    )
+    def cutover_status(product_id: str) -> dict:
+        return cutover.status_view(product_id)
+
+    @router.get(
+        "/cutovers/{ticket_no}",
+        response_model=TicketDetail,
+        responses={404: {"model": ErrorResponse}},
+        summary="预约版本、开工与逐区归还状态",
+    )
+    def ticket_detail(product_id: str, ticket_no: str) -> dict:
+        return cutover.ticket_detail(product_id, ticket_no)
+
+    @router.post(
+        "/cutovers/{ticket_no}/reschedule",
+        response_model=TicketView,
+        responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        summary="改期（仅未开工单；失败保留原预约）",
+    )
+    def reschedule_ticket(product_id: str, ticket_no: str, body: TicketRescheduleIn) -> dict:
+        return cutover.reschedule_ticket(
+            product_id, ticket_no, body.model_dump(), body.operator
+        )
+
+    @router.post(
+        "/cutovers/{ticket_no}/cancel",
+        response_model=TicketView,
+        responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        summary="撤销（仅未开工单）",
+    )
+    def cancel_ticket(product_id: str, ticket_no: str, body: TicketCancelIn) -> dict:
+        return cutover.cancel_ticket(
+            product_id, ticket_no, body.reason, body.operator
+        )
+
+    @router.post(
+        "/cutovers/{ticket_no}/start",
+        response_model=TicketStartOut,
+        responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        summary="现场凭当前预约版本申请开工（全部校验通过才发放凭据并占用整单区域）",
+    )
+    def start_ticket(product_id: str, ticket_no: str, body: TicketStartIn) -> dict:
+        return cutover.start_ticket(product_id, ticket_no, body.model_dump())
+
+    @router.post(
+        "/cutovers/{ticket_no}/areas/{area_id}/return",
+        response_model=AreaReturnOut,
+        responses={403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        summary="凭开工凭据逐区归还（目标区无活动告警才可归还）",
+    )
+    def return_area(
+        product_id: str, ticket_no: str, area_id: str, body: AreaReturnIn
+    ) -> dict:
+        return cutover.return_area(product_id, ticket_no, area_id, body.model_dump())
 
     app.include_router(router)
 

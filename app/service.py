@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from .db import Database, utc_now
@@ -31,17 +32,32 @@ OPEN_ROUND_STATUSES = (ACTIVE, AWAITING)
 
 
 class DomainError(Exception):
-    """业务规则冲突；HTTP 层映射为稳定的 4xx 错误体。"""
+    """业务规则冲突；HTTP 层映射为稳定的 4xx 错误体。
 
-    def __init__(self, status_code: int, code: str, message: str):
+    detail 用于冲突类错误附带结构化信息（例如割接预约的冲突区域与不达标
+    冗余组），常规错误保持只有 code/message。
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        detail: Optional[dict] = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.detail = detail
 
 
-def _conflict(code: str, message: str) -> DomainError:
-    return DomainError(409, code, message)
+def _conflict(code: str, message: str, detail: Optional[dict] = None) -> DomainError:
+    return DomainError(409, code, message, detail)
+
+
+def _bad_request(code: str, message: str, detail: Optional[dict] = None) -> DomainError:
+    return DomainError(400, code, message, detail)
 
 
 def _not_found(message: str) -> DomainError:
@@ -90,6 +106,1063 @@ def _event(
             utc_now(),
         ),
     ).lastrowid
+
+
+# ---------------------------------------------------------------- 计划割接
+#
+# 与告警/故障共用同一数据库与写锁：预约、规则变更、开工、归还和信号写入都
+# 在 BEGIN IMMEDIATE 下串行提交，因而彼此有一致的先后顺序。
+#
+# 时间约定：窗口为 UTC 左闭右开 [start, end)；窗口比较全部使用规范化后的
+# 毫秒精度字符串（与 utc_now() 同格式），可直接按字典序比较。
+#
+# 名词：
+#   ticket    预约单（product 内 ticket_no 唯一），保存 window/version/status；
+#   plan      预约的区域集合（cutover_ticket_area）：occupied=1 表示该区
+#             已被实际占用、尚未归还；
+#   group     冗余组（product 内 group_id 唯一）；
+#   member    组成员区域（同一区域可属于多个组）。
+#
+# 关键不变量：
+#   * 日历预留与“实际占用”分离：scheduled/started 都占日历窗口；只有
+#     started 且 occupied=1 才是实际占用，且只能由现场显式逐区归还释放。
+#   * 日历窗口一经开工即冻结（改期/撤销被拒），提前归还也不缩短窗口。
+#   * 规则变更保护两类状态：scheduled 的剩余窗口、occupied 的当前实际占用。
+
+TICKET_SCHEDULED = "scheduled"
+TICKET_STARTED = "started"
+TICKET_CANCELLED = "cancelled"
+
+
+def normalize_utc(value: str, field: str) -> str:
+    """把 ISO-8601 时间规范化为 UTC 毫秒串；无时区按 UTC 处理。
+
+    输出格式与 utc_now() 完全一致（毫秒精度），因此窗口比较可以直接使用
+    字符串字典序，且与数据库中的时间戳同构。
+    """
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise _bad_request(
+            "invalid_time",
+            f"{field} 不是合法的 ISO-8601 时间: {value}",
+        )
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    parsed = parsed.astimezone(timezone.utc)
+    millis = parsed.microsecond // 1000
+    return parsed.strftime("%Y-%m-%dT%H:%M:%S.") + f"{millis:03d}Z"
+
+
+def windows_overlap(a_start: str, a_end: str, b_start: str, b_end: str) -> bool:
+    """左闭右开窗口是否在任一时刻相交。"""
+    return a_start < b_end and b_start < a_end
+
+
+def _segments(
+    intervals: list[tuple[str, str, set[str]]]
+) -> list[tuple[str, str, set[str]]]:
+    """把若干 [start, end) 上的区域集合切成“扣除集合恒定”的连续分段。
+
+    只返回长度为正、且至少有一段区间覆盖的分段。分段点取所有起止边界；
+    每个分段内是否有覆盖、以及覆盖了哪些区域都是恒定的，因此可以据此精确
+    判断“任一时刻”的可用数。
+    """
+    points = sorted({p for start, end, _ in intervals for p in (start, end)})
+    segments: list[tuple[str, str, set[str]]] = []
+    for left, right in zip(points, points[1:]):
+        if not left < right:
+            continue
+        active: set[str] = set()
+        for start, end, reserved in intervals:
+            if start <= left < end:
+                active |= reserved
+        if not active:
+            continue
+        segments.append((left, right, active))
+    return segments
+
+
+class CutoverCoordinator:
+    """计划割接的预约、放行与逐区归还。
+
+    与 Coordinator 使用同一个 Database 与 event 流水；不执行命令、不发消息。
+    """
+
+    def __init__(self, database: Database):
+        self.db = database
+        # 复用值班协调器的只读视图辅助方法（告警覆盖等）。
+        self._fault = Coordinator(database)
+
+    # ------------------------------------------------------------- 冗余组
+    def put_group(
+        self,
+        product_id: str,
+        group_id: str,
+        data: dict,
+        *,
+        replace_members: bool = True,
+    ) -> dict:
+        members = data.get("areas")
+        if members is not None:
+            members = _dedupe(members)
+        min_available = int(data["min_available"])
+        with self.db.write() as conn:
+            now = utc_now()
+            old = _one(
+                conn,
+                "SELECT * FROM redundancy_group WHERE product_id=? AND group_id=?",
+                (product_id, group_id),
+            )
+            if old is None:
+                if not members:
+                    raise _bad_request(
+                        "group_requires_areas", "新建冗余组至少需要一个成员区域"
+                    )
+                conn.execute(
+                    "INSERT INTO redundancy_group(product_id, group_id, name,"
+                    " min_available, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                    (product_id, group_id, data.get("name"), min_available, now, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE redundancy_group SET name=?, min_available=?,"
+                    " updated_at=? WHERE product_id=? AND group_id=?",
+                    (data.get("name", old["name"]), min_available, now, product_id, group_id),
+                )
+            if members is not None:
+                old_members = {
+                    r["area_id"]
+                    for r in _many(
+                        conn,
+                        "SELECT area_id FROM redundancy_group_member"
+                        " WHERE product_id=? AND group_id=?",
+                        (product_id, group_id),
+                    )
+                }
+                removed = old_members - set(members)
+                added = set(members) - old_members
+                # 不能把尚未归还的区域从组里删掉：否则等于抹掉其实际占用，
+                # 让“实际可用数”凭空回升。整笔变更拒绝并回滚。
+                still_occupied = sorted(removed & self._occupied_areas(conn, product_id))
+                if still_occupied:
+                    raise _conflict(
+                        "group_change_breaks_actual_occupancy",
+                        f"冗余组 {group_id} 不能移除尚未归还的区域",
+                        {
+                            "group_id": group_id,
+                            "removed_areas": still_occupied,
+                        },
+                    )
+                for area_id in members:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO redundancy_group_member(product_id,"
+                        " group_id, area_id) VALUES (?,?,?)",
+                        (product_id, group_id, area_id),
+                    )
+                # 先加后删：即便同时增减，也不能在中间态丢掉尚未归还区域。
+                for area_id in sorted(removed):
+                    conn.execute(
+                        "DELETE FROM redundancy_group_member WHERE product_id=?"
+                        " AND group_id=? AND area_id=?",
+                        (product_id, group_id, area_id),
+                    )
+            else:
+                added = set()
+                removed = set()
+            self._ensure_group_viable(conn, product_id, group_id)
+            group = self._group_view(conn, product_id, group_id)
+            _event(
+                conn,
+                product_id,
+                "cutover_group_saved",
+                detail={
+                    "group_id": group_id,
+                    "min_available": min_available,
+                    "members_added": sorted(added),
+                    "members_removed": sorted(removed),
+                },
+            )
+            return group
+
+    def delete_group(self, product_id: str, group_id: str) -> None:
+        with self.db.write() as conn:
+            group = _one(
+                conn,
+                "SELECT * FROM redundancy_group WHERE product_id=? AND group_id=?",
+                (product_id, group_id),
+            )
+            if group is None:
+                raise _not_found(f"冗余组不存在: {product_id}/{group_id}")
+            conn.execute(
+                "DELETE FROM redundancy_group_member WHERE product_id=? AND group_id=?",
+                (product_id, group_id),
+            )
+            conn.execute(
+                "DELETE FROM redundancy_group WHERE product_id=? AND group_id=?",
+                (product_id, group_id),
+            )
+            _event(
+                conn,
+                product_id,
+                "cutover_group_deleted",
+                detail={"group_id": group_id},
+            )
+
+    def list_groups(self, product_id: str) -> list[dict]:
+        with self.db.read() as conn:
+            rows = _many(
+                conn,
+                "SELECT group_id FROM redundancy_group WHERE product_id=?"
+                " ORDER BY group_id",
+                (product_id,),
+            )
+            return [self._group_view(conn, product_id, r["group_id"]) for r in rows]
+
+    def _ensure_group_viable(self, conn: sqlite3.Connection, product_id: str, group_id: str) -> None:
+        """规则新增/修改后：对已接受预约的剩余窗口和当前实际占用都须满足下限。"""
+        group = _one(
+            conn,
+            "SELECT * FROM redundancy_group WHERE product_id=? AND group_id=?",
+            (product_id, group_id),
+        )
+        members = self._group_members(conn, product_id, group_id)
+        occupied = self._occupied_areas(conn, product_id)
+        violations: list[dict] = []
+
+        # 1) 当前实际占用（occupied=1 的未归还区域）必须仍满足下限。
+        usable_now = len(members - occupied)
+        if usable_now < group["min_available"]:
+            violations.append(
+                {
+                    "kind": "actual_occupancy",
+                    "usable": usable_now,
+                    "min_available": group["min_available"],
+                }
+            )
+
+        # 2) 已接受、尚未开工预约的剩余窗口：窗口内任一时刻扣减其全部预留
+        #    区域后仍须达下限。已开工单的占用不绑定窗口，由上面的“当前实际
+        #    占用”检查覆盖（提前归还会释放实际占用，窗口仅留作日历记录）。
+        now = utc_now()
+        for ticket in self._reserving_tickets(conn, product_id):
+            if ticket["status"] != TICKET_SCHEDULED:
+                continue
+            if ticket["window_end"] <= now:
+                # 窗口已全部过去，没有“剩余窗口”可被破坏。
+                continue
+            if not self._ticket_touches(members, ticket):
+                continue
+            unavailable = ticket["_areas"]
+            usable = len(members - unavailable - occupied)
+            if usable < group["min_available"]:
+                violations.append(
+                    {
+                        "kind": "reservation",
+                        "ticket_no": ticket["ticket_no"],
+                        "ticket_status": ticket["status"],
+                        "window_start": ticket["window_start"],
+                        "window_end": ticket["window_end"],
+                        "unavailable_areas": sorted(unavailable & members),
+                        "usable": usable,
+                        "min_available": group["min_available"],
+                    }
+                )
+        if violations:
+            raise _conflict(
+                "group_change_breaks_availability",
+                f"冗余组 {group_id} 的变更会破坏已接受预约或当前实际占用",
+                {
+                    "group_id": group_id,
+                    "violations": violations,
+                    "members": sorted(members),
+                },
+            )
+
+    def _group_members(self, conn: sqlite3.Connection, product_id: str, group_id: str) -> set[str]:
+        return {
+            r["area_id"]
+            for r in _many(
+                conn,
+                "SELECT area_id FROM redundancy_group_member"
+                " WHERE product_id=? AND group_id=?",
+                (product_id, group_id),
+            )
+        }
+
+    def _group_view(self, conn: sqlite3.Connection, product_id: str, group_id: str) -> dict:
+        group = _one(
+            conn,
+            "SELECT * FROM redundancy_group WHERE product_id=? AND group_id=?",
+            (product_id, group_id),
+        )
+        if group is None:
+            raise _not_found(f"冗余组不存在: {product_id}/{group_id}")
+        members = sorted(self._group_members(conn, product_id, group_id))
+        occupied = self._occupied_areas(conn, product_id)
+        alert_covered = {
+            row["area_id"] for row in self._fault._active_alerts(conn, product_id)
+        }
+        occupied_members = sorted(set(members) & occupied)
+        alert_members = sorted(set(members) & alert_covered)
+        # 查询口径：当前可用 = 成员扣除“未归还的割接占用”与“活动告警覆盖”。
+        # 告警照常受理，所以这里可能低于下限；start/预约的规则各有自己的口径。
+        available = len(members) - len(set(occupied_members) | set(alert_members))
+        below = available < group["min_available"]
+        return {
+            "product_id": product_id,
+            "group_id": group_id,
+            "name": group["name"],
+            "min_available": group["min_available"],
+            "areas": members,
+            "occupied_areas": occupied_members,
+            "active_alert_areas": alert_members,
+            "usable_now": len(members) - len(occupied_members),
+            "available_now": available,
+            "below_minimum": below,
+            "shortfall": group["min_available"] - available if below else 0,
+            "created_at": group["created_at"],
+            "updated_at": group["updated_at"],
+        }
+
+    # ------------------------------------------------------------- 预约
+    def create_ticket(self, product_id: str, data: dict, operator: Optional[str]) -> dict:
+        start = normalize_utc(data["window_start"], "window_start")
+        end = normalize_utc(data["window_end"], "window_end")
+        if not start < end:
+            raise _bad_request("invalid_window", "预约窗口必须满足开始早于结束")
+        if end <= utc_now():
+            raise _bad_request("window_in_past", "预约窗口已到期，不能预约")
+        areas = _dedupe(data["areas"])
+        with self.db.write() as conn:
+            if self._ticket_no_taken(conn, product_id, data["ticket_no"]):
+                # 单号在产品内唯一：重复单号直接拒绝，不产生任何写入。
+                raise _conflict(
+                    "ticket_no_exists",
+                    f"预约单号已存在: {data['ticket_no']}",
+                    {"ticket_no": data["ticket_no"]},
+                )
+            conflicts = self._reservation_conflicts(conn, product_id, start, end, areas)
+            violations = self._group_violations(conn, product_id, areas, start, end)
+            if conflicts or violations:
+                self._raise_reservation_rejected(conflicts, violations)
+            now = utc_now()
+            ticket_id = conn.execute(
+                "INSERT INTO cutover_ticket(product_id, ticket_no, title, status,"
+                " window_start, window_end, version, created_at, updated_at,"
+                " created_by) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    product_id,
+                    data["ticket_no"],
+                    data.get("title"),
+                    TICKET_SCHEDULED,
+                    start,
+                    end,
+                    1,
+                    now,
+                    now,
+                    operator,
+                ),
+            ).lastrowid
+            for area in areas:
+                conn.execute(
+                    "INSERT INTO cutover_ticket_area(product_id, ticket_id, area_id,"
+                    " area_name) VALUES (?,?,?,?)",
+                    (product_id, ticket_id, area, (data.get("area_names") or {}).get(area)),
+                )
+            _event(
+                conn,
+                product_id,
+                "cutover_reserved",
+                detail={
+                    "ticket_id": ticket_id,
+                    "ticket_no": data["ticket_no"],
+                    "version": 1,
+                    "areas": areas,
+                    "window_start": start,
+                    "window_end": end,
+                },
+            )
+            return self._ticket_view(conn, product_id, ticket_id)
+
+    def _ticket_no_taken(self, conn: sqlite3.Connection, product_id: str, ticket_no: str) -> bool:
+        return (
+            _one(
+                conn,
+                "SELECT 1 FROM cutover_ticket WHERE product_id=? AND ticket_no=?",
+                (product_id, ticket_no),
+            )
+            is not None
+        )
+
+    def reschedule_ticket(
+        self,
+        product_id: str,
+        ticket_no: str,
+        data: dict,
+        operator: Optional[str],
+    ) -> dict:
+        start = normalize_utc(data["window_start"], "window_start")
+        end = normalize_utc(data["window_end"], "window_end")
+        if not start < end:
+            raise _bad_request("invalid_window", "预约窗口必须满足开始早于结束")
+        if end <= utc_now():
+            raise _bad_request("window_in_past", "预约窗口已到期，不能改期")
+        with self.db.write() as conn:
+            ticket = self._ticket_row(conn, product_id, ticket_no)
+            self._ensure_mutable(ticket, "改期")
+            areas = set(self._ticket_areas(conn, ticket["id"]))
+            conflicts = self._reservation_conflicts(
+                conn, product_id, start, end, sorted(areas), exclude_ticket_id=ticket["id"]
+            )
+            violations = self._group_violations(
+                conn, product_id, sorted(areas), start, end, exclude_ticket_id=ticket["id"]
+            )
+            if conflicts or violations:
+                # 改期失败不改动原预约（事务内未写入任何东西）。
+                self._raise_reservation_rejected(conflicts, violations)
+            now = utc_now()
+            conn.execute(
+                "UPDATE cutover_ticket SET window_start=?, window_end=?, version=version+1,"
+                " updated_at=? WHERE id=?",
+                (start, end, now, ticket["id"]),
+            )
+            upgraded = _one(conn, "SELECT * FROM cutover_ticket WHERE id=?", (ticket["id"],))
+            _event(
+                conn,
+                product_id,
+                "cutover_rescheduled",
+                detail={
+                    "ticket_id": ticket["id"],
+                    "ticket_no": ticket_no,
+                    "version": upgraded["version"],
+                    "window_start": start,
+                    "window_end": end,
+                    "operator": operator,
+                },
+            )
+            return self._ticket_view(conn, product_id, ticket["id"])
+
+    def cancel_ticket(
+        self, product_id: str, ticket_no: str, reason: Optional[str], operator: Optional[str]
+    ) -> dict:
+        with self.db.write() as conn:
+            ticket = self._ticket_row(conn, product_id, ticket_no)
+            self._ensure_mutable(ticket, "撤销")
+            now = utc_now()
+            conn.execute(
+                "UPDATE cutover_ticket SET status=?, cancelled_at=?, cancel_reason=?,"
+                " updated_at=? WHERE id=?",
+                (TICKET_CANCELLED, now, reason, now, ticket["id"]),
+            )
+            _event(
+                conn,
+                product_id,
+                "cutover_cancelled",
+                detail={
+                    "ticket_id": ticket["id"],
+                    "ticket_no": ticket_no,
+                    "version": ticket["version"],
+                    "reason": reason,
+                    "operator": operator,
+                },
+            )
+            return self._ticket_view(conn, product_id, ticket["id"])
+
+    def _ensure_mutable(self, ticket: sqlite3.Row, action: str) -> None:
+        if ticket["status"] == TICKET_STARTED:
+            raise _conflict(
+                "ticket_started",
+                f"预约单已开工，不能{action}；日历仍保留原窗口",
+                {"ticket_no": ticket["ticket_no"], "status": ticket["status"]},
+            )
+        if ticket["status"] == TICKET_CANCELLED:
+            raise _conflict(
+                "ticket_cancelled",
+                f"预约单已撤销，不能{action}",
+                {"ticket_no": ticket["ticket_no"], "status": ticket["status"]},
+            )
+
+    def _ticket_row(self, conn: sqlite3.Connection, product_id: str, ticket_no: str) -> sqlite3.Row:
+        row = _one(
+            conn,
+            "SELECT * FROM cutover_ticket WHERE product_id=? AND ticket_no=?",
+            (product_id, ticket_no),
+        )
+        if row is None:
+            raise _not_found(f"预约单不存在: {product_id}/{ticket_no}")
+        return row
+
+    def _ticket_areas(self, conn: sqlite3.Connection, ticket_id: int) -> list[str]:
+        return [
+            r["area_id"]
+            for r in _many(
+                conn,
+                "SELECT area_id FROM cutover_ticket_area WHERE ticket_id=?"
+                " ORDER BY area_id",
+                (ticket_id,),
+            )
+        ]
+
+    def _reserving_tickets(self, conn: sqlite3.Connection, product_id: str) -> list[dict]:
+        """所有仍占用日历窗口的预约（scheduled/started），附带其区域集合。
+
+        字典携带 `_areas`，避免在预约/规则/开工校验里为每张单重复查询。
+        """
+        rows = _many(
+            conn,
+            "SELECT * FROM cutover_ticket WHERE product_id=?"
+            " AND status IN ('scheduled','started') ORDER BY id",
+            (product_id,),
+        )
+        tickets = []
+        for row in rows:
+            item = dict(row)
+            item["_areas"] = set(self._ticket_areas(conn, row["id"]))
+            tickets.append(item)
+        return tickets
+
+    def _ticket_touches(self, members: set[str], ticket: dict) -> bool:
+        """预约区域集合与组成员是否有交集。"""
+        return bool(ticket["_areas"] & members)
+
+    def _occupied_areas(self, conn: sqlite3.Connection, product_id: str) -> set[str]:
+        return {
+            r["area_id"]
+            for r in _many(
+                conn,
+                "SELECT area_id FROM cutover_ticket_area WHERE product_id=?"
+                " AND occupied=1",
+                (product_id,),
+            )
+        }
+
+    # ------------------------------------------------- 预约/开工的约束校验
+    def _reservation_conflicts(
+        self,
+        conn: sqlite3.Connection,
+        product_id: str,
+        start: str,
+        end: str,
+        areas: list[str],
+        *,
+        exclude_ticket_id: Optional[int] = None,
+    ) -> list[dict]:
+        """返回与本次窗口/区域冲突的已有预约（任一时刻同区不可被两单预留）。"""
+        wanted = set(areas)
+        conflicts: list[dict] = []
+        for other in self._reserving_tickets(conn, product_id):
+            if exclude_ticket_id is not None and other["id"] == exclude_ticket_id:
+                continue
+            if not windows_overlap(start, end, other["window_start"], other["window_end"]):
+                continue
+            shared = sorted(wanted & other["_areas"])
+            if shared:
+                conflicts.append(
+                    {
+                        "ticket_no": other["ticket_no"],
+                        "ticket_status": other["status"],
+                        "areas": shared,
+                        "window_start": other["window_start"],
+                        "window_end": other["window_end"],
+                    }
+                )
+        return conflicts
+
+    def _group_violations(
+        self,
+        conn: sqlite3.Connection,
+        product_id: str,
+        areas: list[str],
+        start: str,
+        end: str,
+        *,
+        exclude_ticket_id: Optional[int] = None,
+    ) -> list[dict]:
+        """窗口内任一时刻，扣减该时刻所有预留区域后各相关组须达到下限。
+
+        预留在窗口内变动的时点只有各单的起止边界，因此对 [start, end) 做
+        精确的分段扫描：每个分段内被扣减的区域集合恒定。对每个相关组取
+        可用数最低的分段用于拒绝信息。
+        """
+        intervals: list[tuple[str, str, set[str]]] = [(start, end, set(areas))]
+        for ticket in self._reserving_tickets(conn, product_id):
+            if exclude_ticket_id is not None and ticket["id"] == exclude_ticket_id:
+                continue
+            if not windows_overlap(start, end, ticket["window_start"], ticket["window_end"]):
+                continue
+            intervals.append(
+                (ticket["window_start"], ticket["window_end"], set(ticket["_areas"]))
+            )
+        segments = _segments(intervals)
+        returns = []
+        for row in _many(
+            conn,
+            "SELECT * FROM redundancy_group WHERE product_id=? ORDER BY group_id",
+            (product_id,),
+        ):
+            members = self._group_members(conn, product_id, row["group_id"])
+            if not any(members & reserved for _, _, reserved in segments):
+                continue
+            worst_usable = min(len(members - reserved) for _, _, reserved in segments)
+            at, _, worst_reserved = min(
+                segments, key=lambda s: len(members - s[2])
+            )
+            if worst_usable < row["min_available"]:
+                returns.append(
+                    {
+                        "group_id": row["group_id"],
+                        "min_available": row["min_available"],
+                        "members": sorted(members),
+                        "unavailable_areas": sorted(members & worst_reserved),
+                        "usable": worst_usable,
+                        "shortfall": row["min_available"] - worst_usable,
+                        "at": at,
+                    }
+                )
+        return returns
+
+    def _raise_reservation_rejected(
+        self, conflicts: list[dict], violations: list[dict]
+    ) -> None:
+        """整单拒绝：同时区分冲突区域与不达标冗余组。"""
+        detail = {
+            "conflict_areas": sorted({a for c in conflicts for a in c["areas"]}),
+            "conflicts": conflicts,
+            "violating_groups": [v["group_id"] for v in violations],
+            "group_violations": violations,
+        }
+        if conflicts and violations:
+            code = "reservation_rejected"
+            message = "预约被拒：存在区域冲突且冗余组可用数低于下限"
+        elif conflicts:
+            code = "reservation_conflict"
+            message = "预约被拒：窗口内有其他预约预留了相同区域"
+        else:
+            code = "redundancy_below_minimum"
+            message = "预约被拒：扣减预留区域后冗余组可用数低于下限"
+        raise _conflict(code, message, detail)
+
+    # ------------------------------------------------------------- 开工
+    def start_ticket(
+        self, product_id: str, ticket_no: str, data: dict
+    ) -> dict:
+        version = int(data["version"])
+        areas_declared = data.get("areas")
+        with self.db.write() as conn:
+            ticket = self._ticket_row(conn, product_id, ticket_no)
+            if areas_declared is not None:
+                declared = set(_dedupe(areas_declared))
+                if declared != set(self._ticket_areas(conn, ticket["id"])):
+                    raise _bad_request(
+                        "areas_mismatch",
+                        "开工请求的区域与预约单不一致",
+                        {
+                            "expected": sorted(self._ticket_areas(conn, ticket["id"])),
+                            "received": sorted(declared),
+                        },
+                    )
+            if ticket["status"] == TICKET_STARTED and version == ticket["start_version"]:
+                # 重送已成功的开工请求：返回原结果，不做任何写入/重置。
+                return self._start_result(conn, product_id, ticket["id"], replayed=True)
+            self._ensure_startable(ticket, version)
+            areas = set(self._ticket_areas(conn, ticket["id"]))
+            now = utc_now()
+            if not (ticket["window_start"] <= now < ticket["window_end"]):
+                raise _conflict(
+                    "outside_window",
+                    "当前不在预约窗口内，不能开工",
+                    {
+                        "ticket_no": ticket_no,
+                        "window_start": ticket["window_start"],
+                        "window_end": ticket["window_end"],
+                        "now": now,
+                    },
+                )
+            alerts = self._active_alerts_for(conn, product_id, sorted(areas))
+            if alerts:
+                raise _conflict(
+                    "target_area_alert_active",
+                    "目标区域存在活动告警，不能开工",
+                    {"conflict_areas": sorted(alerts)},
+                )
+            occupied = self._occupied_areas(conn, product_id)
+            blocked = sorted(areas & occupied)
+            if blocked:
+                raise _conflict(
+                    "area_occupied_by_cutover",
+                    "目标区域已被其他已开工割接占用",
+                    {"conflict_areas": blocked, "occupied_areas": sorted(occupied)},
+                )
+            violations = self._start_group_violations(conn, product_id, areas, occupied)
+            if violations:
+                raise _conflict(
+                    "redundancy_below_minimum",
+                    "开工后冗余组可用数将低于下限",
+                    {
+                        "violating_groups": [v["group_id"] for v in violations],
+                        "group_violations": violations,
+                    },
+                )
+            credential = f"CT-{ticket['id']}-{secrets.token_hex(8)}"
+            conn.execute(
+                "UPDATE cutover_ticket SET status=?, started_at=?, start_version=?,"
+                " credential=?, started_by=?, updated_at=? WHERE id=?",
+                (
+                    TICKET_STARTED,
+                    now,
+                    version,
+                    credential,
+                    data.get("operator"),
+                    now,
+                    ticket["id"],
+                ),
+            )
+            for area_id in sorted(areas):
+                conn.execute(
+                    "UPDATE cutover_ticket_area SET occupied=1, returned_at=NULL,"
+                    " returned_by=NULL WHERE ticket_id=? AND area_id=?",
+                    (ticket["id"], area_id),
+                )
+                _event(
+                    conn,
+                    product_id,
+                    "cutover_area_occupied",
+                    area_id=area_id,
+                    detail={"ticket_id": ticket["id"], "ticket_no": ticket_no},
+                )
+            _event(
+                conn,
+                product_id,
+                "cutover_started",
+                detail={
+                    "ticket_id": ticket["id"],
+                    "ticket_no": ticket_no,
+                    "version": version,
+                    "areas": sorted(areas),
+                    "credential": credential,
+                    "operator": data.get("operator"),
+                },
+            )
+            return self._start_result(conn, product_id, ticket["id"], replayed=False)
+
+    def _ensure_startable(self, ticket: sqlite3.Row, version: int) -> None:
+        if ticket["status"] == TICKET_CANCELLED:
+            raise _conflict(
+                "ticket_cancelled",
+                "预约单已撤销，不能开工",
+                {"ticket_no": ticket["ticket_no"], "status": ticket["status"]},
+            )
+        # 已开工：只有“当前预约版本”的重送才返回原结果；旧版本一律拒绝，
+        # 且绝不重置任何归还状态。
+        if ticket["status"] == TICKET_STARTED:
+            if version == ticket["start_version"]:
+                return
+            raise _conflict(
+                "stale_ticket_version",
+                "预约单已按其他版本开工，当前请求版本不是开工时的预约版本",
+                {
+                    "ticket_no": ticket["ticket_no"],
+                    "requested_version": version,
+                    "current_version": ticket["version"],
+                    "start_version": ticket["start_version"],
+                },
+            )
+        if version != ticket["version"]:
+            raise _conflict(
+                "stale_ticket_version",
+                "预约版本已过期，请使用当前预约版本开工",
+                {
+                    "ticket_no": ticket["ticket_no"],
+                    "requested_version": version,
+                    "current_version": ticket["version"],
+                },
+            )
+
+    def _active_alerts_for(
+        self, conn: sqlite3.Connection, product_id: str, areas: list[str]
+    ) -> set[str]:
+        """区域当前的活动告警覆盖。仅“活动信号”算数，待确认结案轮次不算。"""
+        wanted = set(areas)
+        return {
+            row["area_id"]
+            for row in self._fault._active_alerts(conn, product_id)
+            if row["area_id"] in wanted
+        }
+
+    def _start_group_violations(
+        self,
+        conn: sqlite3.Connection,
+        product_id: str,
+        target_areas: set[str],
+        occupied: set[str],
+    ) -> list[dict]:
+        """对包含任一目标区域的组：扣“活动告警覆盖 ∪ 实际未归还 ∪ 目标区域”。"""
+        alert_covered = {
+            row["area_id"] for row in self._fault._active_alerts(conn, product_id)
+        }
+        unavailable = alert_covered | occupied | target_areas
+        violations: list[dict] = []
+        for row in _many(
+            conn,
+            "SELECT * FROM redundancy_group WHERE product_id=? ORDER BY group_id",
+            (product_id,),
+        ):
+            members = self._group_members(conn, product_id, row["group_id"])
+            if not members & target_areas:
+                continue
+            covered = sorted(members & unavailable)
+            usable = len(members) - len(covered)
+            if usable < row["min_available"]:
+                violations.append(
+                    {
+                        "group_id": row["group_id"],
+                        "min_available": row["min_available"],
+                        "members": sorted(members),
+                        "unavailable_areas": covered,
+                        "active_alert_areas": sorted(members & alert_covered),
+                        "occupied_areas": sorted(members & occupied),
+                        "target_areas": sorted(members & target_areas),
+                        "usable": usable,
+                        "shortfall": row["min_available"] - usable,
+                    }
+                )
+        return violations
+
+    # ------------------------------------------------------------- 归还
+    def return_area(
+        self, product_id: str, ticket_no: str, area_id: str, data: dict
+    ) -> dict:
+        credential = data["credential"]
+        with self.db.write() as conn:
+            ticket = self._ticket_row(conn, product_id, ticket_no)
+            if ticket["status"] != TICKET_STARTED:
+                raise _conflict(
+                    "ticket_not_started",
+                    "预约单尚未开工，没有可归还的区域",
+                    {"ticket_no": ticket_no, "status": ticket["status"]},
+                )
+            if credential != ticket["credential"]:
+                raise _forbidden(
+                    "invalid_credential",
+                    "开工凭据无效或不属于该预约单",
+                )
+            row = _one(
+                conn,
+                "SELECT * FROM cutover_ticket_area WHERE ticket_id=? AND area_id=?",
+                (ticket["id"], area_id),
+            )
+            if row is None:
+                raise _not_found(f"区域不在该预约单中: {ticket_no}/{area_id}")
+            if row["occupied"] == 0:
+                # 重复归还 / 已提前归还：幂等返回原状态，不产生新变更。
+                return self._return_result(conn, product_id, ticket["id"], area_id, replayed=True)
+            if self._active_alerts_for(conn, product_id, [area_id]):
+                raise _conflict(
+                    "area_alert_active",
+                    f"区域 {area_id} 当前存在活动告警，不能归还",
+                    {"conflict_areas": [area_id]},
+                )
+            now = utc_now()
+            conn.execute(
+                "UPDATE cutover_ticket_area SET occupied=0, returned_at=?, returned_by=?"
+                " WHERE ticket_id=? AND area_id=?",
+                (now, data.get("operator"), ticket["id"], area_id),
+            )
+            _event(
+                conn,
+                product_id,
+                "cutover_area_returned",
+                area_id=area_id,
+                detail={
+                    "ticket_id": ticket["id"],
+                    "ticket_no": ticket_no,
+                    "operator": data.get("operator"),
+                },
+            )
+            return self._return_result(conn, product_id, ticket["id"], area_id, replayed=False)
+
+    def _return_result(
+        self,
+        conn: sqlite3.Connection,
+        product_id: str,
+        ticket_id: int,
+        area_id: str,
+        *,
+        replayed: bool,
+    ) -> dict:
+        view = self._ticket_view(conn, product_id, ticket_id)
+        area = next(a for a in view["areas"] if a["area_id"] == area_id)
+        return {
+            "ticket_no": view["ticket_no"],
+            "ticket_status": view["status"],
+            "area": area,
+            "replayed": replayed,
+            "all_returned": view["all_returned"],
+            "ticket": view,
+        }
+
+    def _start_result(
+        self, conn: sqlite3.Connection, product_id: str, ticket_id: int, *, replayed: bool
+    ) -> dict:
+        view = self._ticket_view(conn, product_id, ticket_id)
+        return {
+            "ticket_no": view["ticket_no"],
+            "ticket_status": view["status"],
+            "version": view["version"],
+            "start_version": view["start_version"],
+            "started_at": view["started_at"],
+            "credential": view["credential"],
+            "areas": [a["area_id"] for a in view["areas"]],
+            "replayed": replayed,
+            "ticket": view,
+        }
+
+    # ------------------------------------------------------------- 查询
+    def list_tickets(self, product_id: str, *, status: Optional[str] = None) -> list[dict]:
+        with self.db.read() as conn:
+            if status is None:
+                rows = _many(
+                    conn,
+                    "SELECT id FROM cutover_ticket WHERE product_id=? ORDER BY id",
+                    (product_id,),
+                )
+            else:
+                rows = _many(
+                    conn,
+                    "SELECT id FROM cutover_ticket WHERE product_id=? AND status=?"
+                    " ORDER BY id",
+                    (product_id, status),
+                )
+            return [self._ticket_view(conn, product_id, r["id"]) for r in rows]
+
+    def ticket_detail(self, product_id: str, ticket_no: str) -> dict:
+        with self.db.read() as conn:
+            ticket = self._ticket_row(conn, product_id, ticket_no)
+            view = self._ticket_view(conn, product_id, ticket["id"])
+            view["events"] = [
+                {
+                    "event_id": r["id"],
+                    "kind": r["kind"],
+                    "area_id": r["area_id"],
+                    "detail": r["detail"],
+                    "created_at": r["created_at"],
+                }
+                for r in _many(
+                    conn,
+                    "SELECT * FROM event WHERE product_id=? AND kind LIKE 'cutover_%'"
+                    " AND detail LIKE ? ORDER BY id",
+                    (product_id, f'%"ticket_id": {ticket["id"]}%'),
+                )
+            ]
+            return view
+
+    def calendar_view(
+        self, product_id: str, start: Optional[str] = None, end: Optional[str] = None
+    ) -> dict:
+        """日历视图：预约与已开工单的窗口（已开工即使提前归还仍保留原窗口）。"""
+        start_n = normalize_utc(start, "start") if start else None
+        end_n = normalize_utc(end, "end") if end else None
+        with self.db.read() as conn:
+            entries = []
+            for ticket in self._reserving_tickets(conn, product_id):
+                if start_n and not (ticket["window_end"] > start_n):
+                    continue
+                if end_n and not (ticket["window_start"] < end_n):
+                    continue
+                entries.append(self._ticket_view(conn, product_id, ticket["id"]))
+            return {
+                "product_id": product_id,
+                "window_start": start_n,
+                "window_end": end_n,
+                "entries": entries,
+            }
+
+    def status_view(self, product_id: str) -> dict:
+        """割接总览：各单状态 + 各冗余组当前是否低于下限。"""
+        with self.db.read() as conn:
+            groups = [
+                self._group_view(conn, product_id, r["group_id"])
+                for r in _many(
+                    conn,
+                    "SELECT group_id FROM redundancy_group WHERE product_id=?"
+                    " ORDER BY group_id",
+                    (product_id,),
+                )
+            ]
+        tickets = self.list_tickets(product_id)
+        return {
+            "product_id": product_id,
+            "groups": groups,
+            "groups_below_minimum": [g for g in groups if g["below_minimum"]],
+            "tickets": tickets,
+            "started_tickets": [t for t in tickets if t["status"] == TICKET_STARTED],
+            "open_occupancies": [
+                {"ticket_no": t["ticket_no"], "area_id": a["area_id"]}
+                for t in tickets
+                for a in t["areas"]
+                if a["occupied"]
+            ],
+        }
+
+    def _ticket_view(self, conn: sqlite3.Connection, product_id: str, ticket_id: int) -> dict:
+        ticket = _one(conn, "SELECT * FROM cutover_ticket WHERE id=?", (ticket_id,))
+        if ticket is None:
+            raise _not_found(f"预约单不存在: {product_id}/{ticket_id}")
+        areas = _many(
+            conn,
+            "SELECT * FROM cutover_ticket_area WHERE ticket_id=? ORDER BY area_id",
+            (ticket_id,),
+        )
+        area_views = [
+            {
+                "area_id": row["area_id"],
+                "area_name": row["area_name"],
+                "occupied": bool(row["occupied"]),
+                "returned": row["returned_at"] is not None,
+                "returned_at": row["returned_at"],
+                "returned_by": row["returned_by"],
+            }
+            for row in areas
+        ]
+        occupied_count = sum(1 for a in area_views if a["occupied"])
+        return {
+            "product_id": ticket["product_id"],
+            "ticket_no": ticket["ticket_no"],
+            "title": ticket["title"],
+            "status": ticket["status"],
+            "version": ticket["version"],
+            "window_start": ticket["window_start"],
+            "window_end": ticket["window_end"],
+            "created_at": ticket["created_at"],
+            "updated_at": ticket["updated_at"],
+            "created_by": ticket["created_by"],
+            "started_at": ticket["started_at"],
+            "start_version": ticket["start_version"],
+            "credential": ticket["credential"],
+            "started_by": ticket["started_by"],
+            "cancelled_at": ticket["cancelled_at"],
+            "cancel_reason": ticket["cancel_reason"],
+            "areas": area_views,
+            "area_ids": [a["area_id"] for a in area_views],
+            "occupied_areas": [a["area_id"] for a in area_views if a["occupied"]],
+            "returned_areas": [a["area_id"] for a in area_views if a["returned"]],
+            "all_returned": bool(area_views) and occupied_count == 0,
+        }
+
+
+def _dedupe(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
 
 
 class Coordinator:
